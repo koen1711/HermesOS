@@ -72,11 +72,11 @@ export SMP
 
 python3 "$PYTHON_PROFILER" _refuse-live-session
 
-for PORT in 1234 8000
+for PORT in 1234 "${HERMES_BENCH_PORT:-8000}"
 do
 	if python3 -c 'import socket, sys; s = socket.socket(); s.settimeout(1); sys.exit(0 if s.connect_ex(("127.0.0.1", int(sys.argv[1]))) == 0 else 1)' "$PORT"
 	then
-		echo "port $PORT is already in use on this host (QEMU needs 1234 for the debug stub and 8000 for the guest forward): stop whatever listens on it"
+		echo "port $PORT is already in use on this host (QEMU needs 1234 for the debug stub and $PORT for the guest forward, which HERMES_BENCH_PORT moves): stop whatever listens on it"
 		exit 1
 	fi
 done
