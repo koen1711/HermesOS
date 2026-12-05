@@ -31,6 +31,7 @@ tcp_seq tcp_new_isn(const struct inpcb* inp);
 void tcp_sendseqinit(struct tcpcb* tp);
 
 uint16_t tcp_local_mss(const struct tcpcb* tp);
+bool tcp_route_tso(const struct tcpcb* tp);
 void tcp_state_change(struct tcpcb* tp, enum tcp_state new_state);
 void tcp_established(struct tcpcb* tp);
 void tcp_enter_timewait(struct tcpcb* tp);

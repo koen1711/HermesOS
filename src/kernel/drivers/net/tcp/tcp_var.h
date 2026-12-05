@@ -117,6 +117,7 @@ struct tcpcb {
 
     uint16_t mss;
     uint16_t peer_mss;
+    bool tso;
 
     struct tcp_reassemble_entry* reassemble_queue;
     uint32_t reassemble_len;

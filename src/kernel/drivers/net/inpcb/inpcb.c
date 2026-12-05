@@ -408,6 +408,14 @@ uint16_t inpcb_l4_checksum(const struct netbuf* nb, const size_t offset, const s
     return ~sum & 0xFFFF;
 }
 
+uint16_t inpcb_l4_pseudo(const size_t len, const uint8_t proto, const struct in6_addr* src,
+                         const struct in6_addr* dst)
+{
+    return (uint16_t)(inpcb_is_v4_mapped(dst)
+        ? inet_pseudo_checksum4(inpcb_unmap_v4(src), inpcb_unmap_v4(dst), proto, (uint16_t)len)
+        : inet_pseudo_checksum6(src, dst, proto, (uint32_t)len));
+}
+
 int inpcb_ip_output(const struct inpcb* inp, struct netbuf* nb, const uint8_t proto,
                     const struct in6_addr* src, const struct in6_addr* dst)
 {

@@ -21,6 +21,58 @@ option(HERMES_UNIKERNEL "Trusted workload: every process runs in ring 0, syscall
 set(HERMES_NETISR_IDLE_POLL_US 30 CACHE STRING "How long an idle CPU keeps polling RX after the last packet, in µs (0 disables)")
 set(HERMES_NETISR_IDLE_POLL_MAX_US 100 CACHE STRING "Upper bound on one idle RX poll, in µs")
 
+function(hermes_choice name default doc)
+    set(${name} ${default} CACHE STRING "${doc}")
+    set_property(CACHE ${name} PROPERTY STRINGS ${ARGN})
+    if(NOT ${name} IN_LIST ARGN)
+        message(FATAL_ERROR "${name}=${${name}} is not one of: ${ARGN}")
+    endif()
+endfunction()
+
+hermes_choice(HERMES_PAGE_SIZE 2M "Kernel direct map granule, and transparent 2 MiB pages for anonymous user memory" 2M 4K)
+hermes_choice(HERMES_SCHED_POLICY global "One shared FIFO run queue, or per-CPU run queues with affinity and stealing" global percpu)
+set(HERMES_SCHED_HZ 1000 CACHE STRING "Scheduler tick rate")
+hermes_choice(HERMES_NETISR_MODE softintr "Where network RX work runs: softints, per-CPU kernel threads, or a dedicated polling CPU" softintr thread poll)
+option(HERMES_NET_OFFLOAD "Negotiate checksum offload and TSO with the NIC" ON)
+option(HERMES_NET_TX_BATCH "Batch TX doorbells per CPU and per device" ON)
+set(HERMES_NETISR_FLOWS 8 CACHE STRING "Software flow queues per mpsafe protocol")
+hermes_choice(HERMES_NET_LOCKING fine "TCP under per-socket locks, or everything under the global net lock" fine giant)
+hermes_choice(HERMES_VFS_MODEL direct "Socket syscalls straight from the fd to the socket layer, or through the generic VFS file path" direct generic)
+option(HERMES_KSTAT "Per-CPU counters and PMU events at /dev/kstat" OFF)
+
+set(HERMES_CONFIG_STRING "page=${HERMES_PAGE_SIZE},sched=${HERMES_SCHED_POLICY},hz=${HERMES_SCHED_HZ},netisr=${HERMES_NETISR_MODE},offload=${HERMES_NET_OFFLOAD},txbatch=${HERMES_NET_TX_BATCH},flows=${HERMES_NETISR_FLOWS},locking=${HERMES_NET_LOCKING},vfs=${HERMES_VFS_MODEL},unikernel=${HERMES_UNIKERNEL},idlepoll=${HERMES_NETISR_IDLE_POLL_US}")
+set(HERMES_MODE_DEFINITIONS
+    HERMES_CONFIG_STRING="${HERMES_CONFIG_STRING}"
+    HERMES_SCHED_HZ=${HERMES_SCHED_HZ}
+    NETISR_FLOWS=${HERMES_NETISR_FLOWS})
+if(HERMES_PAGE_SIZE STREQUAL 4K)
+    list(APPEND HERMES_MODE_DEFINITIONS HERMES_PAGE_SIZE_4K)
+endif()
+if(HERMES_SCHED_POLICY STREQUAL percpu)
+    list(APPEND HERMES_MODE_DEFINITIONS HERMES_SCHED_PERCPU)
+endif()
+if(HERMES_NETISR_MODE STREQUAL thread)
+    list(APPEND HERMES_MODE_DEFINITIONS HERMES_NETISR_THREAD)
+elseif(HERMES_NETISR_MODE STREQUAL poll)
+    list(APPEND HERMES_MODE_DEFINITIONS HERMES_NETISR_POLL)
+endif()
+if(NOT HERMES_NET_OFFLOAD)
+    list(APPEND HERMES_MODE_DEFINITIONS HERMES_NET_NO_OFFLOAD)
+endif()
+if(NOT HERMES_NET_TX_BATCH)
+    list(APPEND HERMES_MODE_DEFINITIONS HERMES_NET_NO_TX_BATCH)
+endif()
+if(HERMES_NET_LOCKING STREQUAL giant)
+    list(APPEND HERMES_MODE_DEFINITIONS HERMES_NET_GIANT)
+endif()
+if(HERMES_VFS_MODEL STREQUAL generic)
+    list(APPEND HERMES_MODE_DEFINITIONS HERMES_VFS_GENERIC)
+endif()
+if(HERMES_KSTAT)
+    list(APPEND HERMES_MODE_DEFINITIONS HERMES_KSTAT)
+endif()
+message(STATUS "Hermes configuration: ${HERMES_CONFIG_STRING}")
+
 list(APPEND SOURCES ${ALL_ASM_SOURCES})
 set_source_files_properties(${ALL_ASM_SOURCES} PROPERTIES LANGUAGE ASM)
 
@@ -62,6 +114,7 @@ target_link_options(${PROJECT_NAME} PRIVATE
 
 target_compile_definitions(${PROJECT_NAME} PRIVATE
     $<$<COMPILE_LANGUAGE:C>:NETISR_IDLE_POLL_US=${HERMES_NETISR_IDLE_POLL_US} NETISR_IDLE_POLL_MAX_US=${HERMES_NETISR_IDLE_POLL_MAX_US}>)
+target_compile_definitions(${PROJECT_NAME} PRIVATE "$<$<COMPILE_LANGUAGE:C>:${HERMES_MODE_DEFINITIONS}>")
 
 if(HERMES_PROFILER)
     target_include_directories(${PROJECT_NAME} PRIVATE profiler/kernel)

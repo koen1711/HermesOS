@@ -11,6 +11,7 @@
 #include <hardware/memory/mmu.h>
 #include <hardware/memory/pmm.h>
 #include <hardware/smp/lapic.h>
+#include <hardware/cpu/msr.h>
 
 #define PERF_EVT_SEL0 0xC0010200
 #define PERF_CTR0     0xC0010201
@@ -78,18 +79,6 @@ static struct profiler_percpu percpu[MAX_CPUS];
 static uint64_t stale_window_tsc;
 static volatile bool ready;
 
-static inline uint64_t rdmsr(const uint32_t msr)
-{
-    uint32_t lo, hi;
-    asm volatile("rdmsr" : "=a"(lo), "=d"(hi) : "c"(msr));
-    return (uint64_t)hi << 32 | lo;
-}
-
-static inline void wrmsr(const uint32_t msr, const uint64_t value)
-{
-    asm volatile("wrmsr" : : "c"(msr), "a"((uint32_t)value), "d"((uint32_t)(value >> 32)));
-}
-
 static inline uint64_t rdtsc()
 {
     uint32_t lo, hi;
@@ -97,23 +86,13 @@ static inline uint64_t rdtsc()
     return (uint64_t)hi << 32 | lo;
 }
 
-static inline void cpuid(const uint32_t leaf, uint32_t* a, uint32_t* b, uint32_t* c, uint32_t* d)
-{
-    asm volatile("cpuid" : "=a"(*a), "=b"(*b), "=c"(*c), "=d"(*d) : "a"(leaf), "c"(0));
-}
-
 static bool pmu_available()
 {
-    uint32_t a, b, c, d;
-    cpuid(0, &a, &b, &c, &d);
-    const bool amd = b == 0x68747541 && d == 0x69746E65 && c == 0x444D4163; // "AuthenticAMD"
-    if (!amd || !lapic_present())
+    if (!cpu_is_amd() || !lapic_present())
         return false;
-    cpuid(0x80000000, &a, &b, &c, &d);
-    if (a < CPUID_EXT_FEATURES)
+    if (cpuid(0x80000000, 0).eax < CPUID_EXT_FEATURES)
         return false;
-    cpuid(CPUID_EXT_FEATURES, &a, &b, &c, &d);
-    return c & CPUID_ECX_PERFCTR_CORE;
+    return cpuid(CPUID_EXT_FEATURES, 0).ecx & CPUID_ECX_PERFCTR_CORE;
 }
 
 static void counter_stop()

@@ -283,6 +283,17 @@ void tcp_ctlinput(const struct inpcb* inp, const int error, const uint32_t mtu)
     }
 }
 
+bool tcp_route_tso(const struct tcpcb* tp)
+{
+    const struct in6_addr* dst = &tp->inp->faddr;
+    struct route_nexthop nh;
+    if (!inpcb_is_v4_mapped(dst) || !route_lookup4(inpcb_unmap_v4(dst), &nh))
+        return false;
+    const bool tso = nh.nif->hwassist & NETIF_CAP_TSO4;
+    netif_rele(nh.nif);
+    return tso;
+}
+
 uint16_t tcp_local_mss(const struct tcpcb* tp)
 {
     const struct in6_addr* dst = &tp->inp->faddr;

@@ -1,4 +1,5 @@
 #include <drivers/net/core/netif.h>
+#include <drivers/net/core/net_config.h>
 
 #include <drivers/net/core/netbuf.h>
 #include <drivers/net/arp/arp.h>
@@ -203,7 +204,7 @@ void netif_tx_batch_restore(const uint32_t depth)
 bool netif_tx_defer(struct netif* nif)
 {
     const auto b = &tx_batch[cpu_this()->index];
-    if (!b->depth)
+    if (!net_tx_batching() || !b->depth)
         return false;
     for (uint32_t i = 0; i < b->n; i++)
         if (b->nifs[i] == nif)

@@ -21,6 +21,13 @@ enum netif_flags
     NETIF_PROMISC = 0x0020
 };
 
+enum netif_hwassist
+{
+    NETIF_CAP_TXCSUM = 0x0001,
+    NETIF_CAP_TSO4 = 0x0002,
+    NETIF_CAP_TSO6 = 0x0004
+};
+
 enum netif_link_state
 {
     NETIF_LINK_UNKNOWN = 0,
@@ -73,6 +80,7 @@ struct netif {
     uint32_t flags;
     uint32_t link_state;
     uint32_t mtu;
+    uint32_t hwassist;
     bool tx_congested;
     uint8_t hw_addr[NETIF_HWADDR_LEN];
     uint8_t hw_addr_len;

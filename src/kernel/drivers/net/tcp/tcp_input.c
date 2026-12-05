@@ -127,6 +127,7 @@ void tcp_mss_update(struct tcpcb* tp, const uint16_t offer)
         mss = 64;
     tp->mss = mss;
     tp->peer_mss = offer;
+    tp->tso = tcp_route_tso(tp);
 }
 
 static void tcp_reassemble_free_entry(struct tcpcb* tp, struct tcp_reassemble_entry* e)
@@ -705,7 +706,7 @@ static bool tcp_process_data(struct tcpcb* tp, struct tcp_seg* seg)
     const int fin = tcp_reassemble(tp, th, seg->data, seg->len);
     seg->data = nullptr;
     if (seg->len)
-        tcp_schedule_ack(tp, in_order);
+        tcp_schedule_ack(tp, in_order && seg->len < 2u * tp->mss);
     if (fin)
         tcp_process_fin(tp);
     return true;

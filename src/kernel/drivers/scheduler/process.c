@@ -1,4 +1,7 @@
 #include "process.h"
+#include <hardware/cpu/msr.h>
+#include <drivers/stats/kstat.h>
+#include "sched_policy.h"
 #include <drivers/net/core/netisr.h>
 #include <hardware/memory/mmu.h>
 #include <hardware/memory/pmm.h>
@@ -94,10 +97,6 @@ static process_t *remove_waiting_process(int wait_id);
 static void init_idle_process();
 static void init_shell_process();
 
-static void wrmsr(const uint32_t msr, const uint64_t value) {
-    asm volatile("wrmsr" : : "c"(msr), "a"((uint32_t)value), "d"((uint32_t)(value >> 32)));
-}
-
 void process_initialize() {
     asm volatile("fninit");
     const uint32_t mxcsr = 0x1F80;
@@ -108,8 +107,83 @@ void process_initialize() {
     init_shell_process();
 }
 
+static int rq_length[MAX_CPUS];
+
+static int rq_index(const int cpu) {
+    return sched_percpu() ? cpu : 0;
+}
+
+static struct dlist *rq_of(const int cpu) {
+    return sched_percpu() ? &per_cpu[cpu].ready : &scheduler.ready;
+}
+
+static bool cpu_schedulable(const int cpu) {
+    return !netisr_owns_cpu(cpu);
+}
+
+static int rq_home(const process_t *proc) {
+    const int preferred = proc->has_run ? proc->last_cpu : cpu_this()->index;
+    if (proc->affinity && !(proc->affinity & 1ULL << preferred)) {
+        for (int i = 0; i < cpu_count(); i++) {
+            if (proc->affinity & 1ULL << i && cpu_schedulable(i)) {
+                return i;
+            }
+        }
+    }
+    return cpu_schedulable(preferred) ? preferred : 0;
+}
+
+static void rq_enqueue(process_t *proc) {
+    const int cpu = rq_index(rq_home(proc));
+    proc->ready_since = kstat_clock();
+    dlist_insert_tail(rq_of(cpu), &proc->link);
+    __atomic_add_fetch(&rq_length[cpu], 1, __ATOMIC_RELAXED);
+}
+
+static process_t *rq_pop(const int cpu) {
+    struct dlist *queue = rq_of(cpu);
+    if (dlist_empty(queue)) {
+        return nullptr;
+    }
+    struct dlist_node *node = dlist_first(queue);
+    dlist_remove(queue, node);
+    __atomic_sub_fetch(&rq_length[cpu], 1, __ATOMIC_RELAXED);
+    process_t *proc = dlist_entry(node, process_t, link);
+    kstat_add_since(KSTAT_runq_wait_tsc, proc->ready_since);
+    return proc;
+}
+
+static bool rq_local_pending(const int cpu) {
+    return __atomic_load_n(&rq_length[rq_index(cpu)], __ATOMIC_RELAXED) > 0;
+}
+
+static int rq_longest_other(const int self) {
+    int longest = -1;
+    for (int i = 0; i < cpu_count(); i++) {
+        if (i != self && __atomic_load_n(&rq_length[i], __ATOMIC_RELAXED) > 0
+            && (longest < 0 || rq_length[i] > rq_length[longest])) {
+            longest = i;
+        }
+    }
+    return longest;
+}
+
+static process_t *rq_pick(const int self) {
+    process_t *next = rq_pop(rq_index(self));
+    if (next || !sched_percpu()) {
+        return next;
+    }
+    const int victim = rq_longest_other(self);
+    if (victim < 0) {
+        return nullptr;
+    }
+    kstat_inc(KSTAT_runq_steals);
+    return rq_pop(victim);
+}
+
 bool process_ready_pending() {
-    return !dlist_empty(&scheduler.ready);
+    const int self = cpu_this()->index;
+    return rq_local_pending(self) || (sched_percpu() && rq_longest_other(self) >= 0);
 }
 
 scheduler_t *scheduler_get() {
@@ -117,19 +191,24 @@ scheduler_t *scheduler_get() {
 }
 
 void process_yield() {
+    const int self = cpu_this()->index;
+    if (!cpu_schedulable(self)) {
+        return;
+    }
     uint64_t flags;
     spinlock_acquire_irqsave(&sched_lock, &flags);
     kick_clear();
-    if (dlist_empty(&scheduler.ready)) {
+    process_t *proc = scheduler_get()->current;
+    const bool idle = proc->pid == IDLE_PROC_PID;
+    if (idle ? !process_ready_pending() : !rq_local_pending(self)) {
         spinlock_release_irqrestore(&sched_lock, flags);
         return;
     }
 
-    process_t *proc = scheduler_get()->current;
     proc->state = PROC_SLOT_READY;
 
     if (proc->pid != IDLE_PROC_PID) {
-        dlist_insert_tail(&scheduler.ready, &proc->link);
+        rq_enqueue(proc);
     }
 
     sched_switch(flags);
@@ -138,6 +217,9 @@ void process_yield() {
 void process_idle_loop() {
     struct cpu *cpu = cpu_this();
     for (;;) {
+        if (netisr_owns_cpu(cpu->index)) {
+            netisr_poll_forever();
+        }
         asm volatile("cli" : : : "memory");
         __atomic_store_n(&cpu->halted, true, __ATOMIC_SEQ_CST);
         if (process_ready_pending()) {
@@ -185,9 +267,10 @@ static int kick_other_idle_cpus(int count) {
         return 0;
     }
     const int start = __atomic_fetch_add(&kick_cursor, 1, __ATOMIC_RELAXED);
-    for (int k = 0; k < n && count > 0; k++) {
+    for (int k = 0; k < 2 * n && count > 0; k++) {
         const int i = (int)(((unsigned)start + (unsigned)k) % (unsigned)n);
-        if (i == self) {
+        const bool has_own_work = sched_percpu() && __atomic_load_n(&rq_length[i], __ATOMIC_RELAXED) > 0;
+        if (i == self || !cpu_schedulable(i) || has_own_work != (k < n)) {
             continue;
         }
         const process_t *cur = __atomic_load_n(&per_cpu[i].current, __ATOMIC_SEQ_CST);
@@ -239,7 +322,7 @@ int process_wakeup_n(const int wait_id, const int count) {
             break;
         }
         proc->state = PROC_SLOT_READY;
-        dlist_insert_tail(&scheduler.ready, &proc->link);
+        rq_enqueue(proc);
         woken++;
     }
     spinlock_release_irqrestore(&sched_lock, flags);
@@ -256,7 +339,7 @@ void process_wake(process_t *proc) {
     if (woke) {
         rb_remove(&scheduler.waiting, &proc->wait_node);
         proc->state = PROC_SLOT_READY;
-        dlist_insert_tail(&scheduler.ready, &proc->link);
+        rq_enqueue(proc);
     }
     spinlock_release_irqrestore(&sched_lock, flags);
     if (woke) {
@@ -320,7 +403,7 @@ void process_wakeup_poll() {
         const struct rb_node *next = rb_next(&proc->wait_node);
         rb_remove(&scheduler.waiting, &proc->wait_node);
         proc->state = PROC_SLOT_READY;
-        dlist_insert_tail(&scheduler.ready, &proc->link);
+        rq_enqueue(proc);
         woken++;
         proc = next ? rb_entry(next, process_t, wait_node) : nullptr;
     }
@@ -374,7 +457,7 @@ void process_interrupt(process_t *proc) {
     if (woke) {
         rb_remove(&scheduler.waiting, &proc->wait_node);
         proc->state = PROC_SLOT_READY;
-        dlist_insert_tail(&scheduler.ready, &proc->link);
+        rq_enqueue(proc);
     }
     spinlock_release_irqrestore(&sched_lock, flags);
     if (woke) {
@@ -648,7 +731,7 @@ long process_clone(const uint64_t flags, const uint64_t stack, int *parent_tid, 
     uint64_t irq;
     spinlock_acquire_irqsave(&sched_lock, &irq);
     proc->state = PROC_SLOT_READY;
-    dlist_insert_tail(&scheduler.ready, &proc->link);
+    rq_enqueue(proc);
     spinlock_release_irqrestore(&sched_lock, irq);
     kick_idle_cpu();
 
@@ -668,7 +751,7 @@ process_t *process_create_kernel(void (*fn)(void *), void *arg) {
     uint64_t irq;
     spinlock_acquire_irqsave(&sched_lock, &irq);
     proc->state = PROC_SLOT_READY;
-    dlist_insert_tail(&scheduler.ready, &proc->link);
+    rq_enqueue(proc);
     spinlock_release_irqrestore(&sched_lock, irq);
     kick_idle_cpu();
     return proc;
@@ -904,15 +987,14 @@ static void schedule() {
     process_t *next;
 
     kick_clear();
-    if (dlist_empty(&scheduler.ready)) {
+    const int self = cpu_this()->index;
+    next = rq_pick(self);
+    if (next == nullptr) {
         next = cpu->idle;
     }
-    else {
-        struct dlist_node *node = dlist_first(&scheduler.ready);
-        dlist_remove(&scheduler.ready, node);
-        next = dlist_entry(node, process_t, link);
-    }
 
+    next->last_cpu = self;
+    next->has_run = true;
     next->state = PROC_SLOT_RUNNING;
     __atomic_store_n(&cpu->current, next, __ATOMIC_SEQ_CST);
 
@@ -945,6 +1027,7 @@ void process_entry_unlock() {
 }
 
 static void switch_process(process_t *prev, process_t *next) {
+    kstat_inc(KSTAT_context_switches);
     set_tss(next);
     asm volatile("fxsave64 %0" : "=m"(prev->fpu_state));
     asm volatile("fxrstor64 %0" : : "m"(next->fpu_state));
@@ -1038,7 +1121,7 @@ int process_spawn_shell(const int tty) {
     uint64_t flags;
     spinlock_acquire_irqsave(&sched_lock, &flags);
     proc->state = PROC_SLOT_READY;
-    dlist_insert_tail(&scheduler.ready, &proc->link);
+    rq_enqueue(proc);
     spinlock_release_irqrestore(&sched_lock, flags);
     kick_idle_cpu();
     return pid;

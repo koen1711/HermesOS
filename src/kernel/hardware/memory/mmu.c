@@ -4,11 +4,17 @@
 
 #include "pmm.h"
 #include "alloc.h"
+#include "page_mode.h"
+#include <drivers/stats/kstat.h>
 #include <hardware/interrupts/panic.h>
 #include <hardware/smp/smp.h>
 #include <utils/sync/spinlock.h>
 
 #define PTE_ADDR 0x000FFFFFFFFFF000ULL
+#define PDE_HUGE_ADDR 0x000FFFFFFFE00000ULL
+#define KERNEL_IMAGE_VIRT 0xFFFFFFFF80000000ULL
+#define KERNEL_IMAGE_PHYS 0x400000ULL
+#define KERNEL_IMAGE_SIZE 0x40000000ULL
 #define MSR_PAT 0x277
 #define PAT_WC_AT_ENTRY_1 0x0007040600070106ULL
 #define CPUID_EDX_PAT (1u << 16)
@@ -48,7 +54,7 @@ static uint64_t* split_two_mb_page(uint64_t* pd, const uint16_t pd_idx) {
     if (!table) return nullptr;
 
     uint64_t* pt = table_at(table);
-    const uint64_t base = entry & 0x000FFFFFFFE00000ULL;
+    const uint64_t base = entry & PDE_HUGE_ADDR;
     const uint64_t flags = (entry & 0xFFFULL & ~MMU_PDE_TWO_MB) | (entry & (1ULL << 63));
     for (int i = 0; i < 512; i++) {
         pt[i] = (base + i * PAGE_SIZE) | flags;
@@ -99,38 +105,36 @@ void unmap_page(const uint64_t virtual_addr) {
     invalidate(virtual_addr);
 }
 
-static void setup_kernel_mapping(uint64_t* pml4) {
-    constexpr uint64_t size = 0x40000000ULL;
+static uint64_t* kernel_pd_for(uint64_t* pml4, const uint64_t virt) {
+    uint64_t* pdpt = get_or_create_table(pml4, virt >> 39 & 0x1FF, 0);
+    uint64_t* pd = pdpt ? get_or_create_table(pdpt, virt >> 30 & 0x1FF, 0) : nullptr;
+    if (!pd) panic("Failed to build the kernel page tables", __FILE__, __LINE__);
+    return pd;
+}
 
-    const uint64_t high_pdpt = allocate_page_table();
-    pml4[511] = high_pdpt | MMU_PRESENT | MMU_WRITABLE;
-
-    const uint64_t kernel_pd = allocate_page_table();
-    table_at(high_pdpt)[510] = kernel_pd | MMU_PRESENT | MMU_WRITABLE;
-
-    uint64_t* pd = table_at(kernel_pd);
-    for (uint64_t i = 0; i < (size / TWO_MEGABYTES); i++) {
-        constexpr uint64_t phys_start = 0x400000ULL;
-        const uint64_t phys_addr = phys_start + (i * TWO_MEGABYTES);
-        pd[i] = phys_addr | MMU_PRESENT | MMU_WRITABLE | MMU_PDE_TWO_MB;
+static void map_kernel_two_mb(uint64_t* pml4, const uint64_t virt, const uint64_t phys) {
+    uint64_t* pd = kernel_pd_for(pml4, virt);
+    if (kernel_huge_pages()) {
+        pd[virt >> 21 & 0x1FF] = phys | MMU_PRESENT | MMU_WRITABLE | MMU_PDE_TWO_MB;
+        return;
     }
+    uint64_t* pt = get_or_create_table(pd, virt >> 21 & 0x1FF, 0);
+    if (!pt) panic("Failed to build the kernel page tables", __FILE__, __LINE__);
+    for (int i = 0; i < PAGES_PER_HUGE_PAGE; i++)
+        pt[i] = (phys + i * PAGE_SIZE) | MMU_PRESENT | MMU_WRITABLE;
+}
+
+static void map_kernel_range(uint64_t* pml4, const uint64_t virt, const uint64_t phys, const uint64_t size) {
+    for (uint64_t off = 0; off < size; off += TWO_MEGABYTES)
+        map_kernel_two_mb(pml4, virt + off, phys + off);
+}
+
+static void setup_kernel_mapping(uint64_t* pml4) {
+    map_kernel_range(pml4, KERNEL_IMAGE_VIRT, KERNEL_IMAGE_PHYS, KERNEL_IMAGE_SIZE);
 }
 
 static void setup_identity_mapping(uint64_t* pml4) {
-    constexpr uint64_t size = IDENTITY_MAP_SIZE;
-
-    const uint64_t pdpt = allocate_page_table();
-    pml4[0] = pdpt | MMU_PRESENT | MMU_WRITABLE;
-
-    const uint64_t identity_pd = allocate_page_table();
-    table_at(pdpt)[0] = identity_pd | MMU_PRESENT | MMU_WRITABLE;
-
-    uint64_t* pd = table_at(identity_pd);
-    for (uint64_t i = 0; i < (size / TWO_MEGABYTES); i++) {
-        constexpr uint64_t phys_start = 0x00000000ULL;
-        const uint64_t phys_addr = phys_start + (i * TWO_MEGABYTES);
-        pd[i] = phys_addr | MMU_PRESENT | MMU_WRITABLE | MMU_PDE_TWO_MB;
-    }
+    map_kernel_range(pml4, 0, 0, IDENTITY_MAP_SIZE);
 }
 
 static void setup_device_mappings(void) {
@@ -145,13 +149,8 @@ static void setup_direct_mapping(uint64_t* pml4) {
 
     for (size_t i = 0; i < count; i++) {
         const uint64_t end = regions[i].addr + regions[i].length;
-        for (uint64_t phys = regions[i].addr & ~(TWO_MEGABYTES - 1); phys < end; phys += TWO_MEGABYTES) {
-            const uint64_t virt = DIRECT_MAP_BASE + phys;
-            uint64_t* pdpt = get_or_create_table(pml4, (virt >> 39) & 0x1FF, 0);
-            uint64_t* pd = pdpt ? get_or_create_table(pdpt, (virt >> 30) & 0x1FF, 0) : nullptr;
-            if (!pd) panic("Failed to build the direct map", __FILE__, __LINE__);
-            pd[virt >> 21 & 0x1FF] = phys | MMU_PRESENT | MMU_WRITABLE | MMU_PDE_TWO_MB;
-        }
+        for (uint64_t phys = regions[i].addr & ~(TWO_MEGABYTES - 1); phys < end; phys += TWO_MEGABYTES)
+            map_kernel_two_mb(pml4, DIRECT_MAP_BASE + phys, phys);
     }
 }
 
@@ -202,7 +201,12 @@ void free_vm(const uint64_t pml4_addr) {
             const uint64_t* pd = table_at(pdpt[j]);
 
             for (int k = 0; k < 512; k++) {
-                if (!(pd[k] & MMU_PRESENT) || (pd[k] & MMU_PDE_TWO_MB)) continue;
+                if (!(pd[k] & MMU_PRESENT)) continue;
+                if (pd[k] & MMU_PDE_TWO_MB) {
+                    if (pd[k] & MMU_USER)
+                        free_physical_pages((void*)(pd[k] & PDE_HUGE_ADDR), PAGES_PER_HUGE_PAGE);
+                    continue;
+                }
                 const uint64_t* pt = table_at(pd[k]);
 
                 for (int l = 0; l < 512; l++) {
@@ -230,6 +234,48 @@ uint64_t* mmu_find_pte(const uint64_t pml4_addr, const uint64_t virtual_addr) {
         table = table_at(entry);
     }
     return &table[virtual_addr >> 12 & 0x1FF];
+}
+
+static uint64_t* find_pde(const uint64_t pml4_addr, const uint64_t virtual_addr) {
+    const uint64_t* pml4 = phys_to_virt(pml4_addr);
+    const uint64_t pml4e = pml4[virtual_addr >> 39 & 0x1FF];
+    if (!(pml4e & MMU_PRESENT)) return nullptr;
+    const uint64_t pdpte = table_at(pml4e)[virtual_addr >> 30 & 0x1FF];
+    if ((pdpte & (MMU_PRESENT | MMU_PDE_TWO_MB)) != MMU_PRESENT) return nullptr;
+    return &table_at(pdpte)[virtual_addr >> 21 & 0x1FF];
+}
+
+uint64_t* mmu_find_leaf(const uint64_t pml4_addr, const uint64_t virtual_addr, bool* huge) {
+    uint64_t* pde = find_pde(pml4_addr, virtual_addr);
+    *huge = pde && (*pde & (MMU_PRESENT | MMU_PDE_TWO_MB)) == (MMU_PRESENT | MMU_PDE_TWO_MB);
+    return *huge ? pde : mmu_find_pte(pml4_addr, virtual_addr);
+}
+
+uint64_t mmu_leaf_frame(const uint64_t leaf, const bool huge, const uint64_t virtual_addr) {
+    return huge ? (leaf & PDE_HUGE_ADDR) + (virtual_addr & ~HUGE_PAGE_MASK & PAGE_MASK) : leaf & PTE_ADDR;
+}
+
+int mmu_split_huge(const uint64_t pml4_addr, const uint64_t virtual_addr) {
+    uint64_t* pde = find_pde(pml4_addr, virtual_addr);
+    if (!pde || (*pde & (MMU_PRESENT | MMU_PDE_TWO_MB)) != (MMU_PRESENT | MMU_PDE_TWO_MB)) return 0;
+    uint64_t* pd = (uint64_t*)((uint64_t)pde & PAGE_MASK);
+    if (!split_two_mb_page(pd, pde - pd)) return -1;
+    invalidate(virtual_addr & HUGE_PAGE_MASK);
+    kstat_inc(KSTAT_huge_pages_split);
+    return 0;
+}
+
+int mmu_map_huge(const uint64_t pml4_addr, const uint64_t virtual_addr, const uint64_t physical_addr,
+                 const uint64_t flags) {
+    uint64_t* pdpt = get_or_create_table(phys_to_virt(pml4_addr), virtual_addr >> 39 & 0x1FF, flags);
+    uint64_t* pd = pdpt ? get_or_create_table(pdpt, virtual_addr >> 30 & 0x1FF, flags) : nullptr;
+    if (!pd) return -1;
+    uint64_t* pde = &pd[virtual_addr >> 21 & 0x1FF];
+    if (*pde) return -1;
+    *pde = physical_addr | flags | MMU_PDE_TWO_MB;
+    invalidate(virtual_addr);
+    kstat_inc(KSTAT_huge_pages_mapped);
+    return 0;
 }
 
 

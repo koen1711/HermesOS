@@ -2,6 +2,7 @@
 
 #include "alloc.h"
 #include "pmm.h"
+#include "page_mode.h"
 #include <hardware/smp/smp.h>
 #include <os/errno.h>
 
@@ -66,6 +67,20 @@ static void invalidate(const uint64_t va)
     asm volatile("invlpg (%0)" : : "r"(va) : "memory");
 }
 
+static uint64_t* pte_at(const struct vm_space* vm, const uint64_t va)
+{
+    if (mmu_split_huge(vm->page_map, va) < 0)
+        return nullptr;
+    return mmu_find_pte(vm->page_map, va);
+}
+
+static bool leaf_allows(const struct vm_space* vm, const uint64_t va, const uint64_t need)
+{
+    bool huge;
+    const uint64_t* leaf = mmu_find_leaf(vm->page_map, va, &huge);
+    return leaf && (__atomic_load_n(leaf, __ATOMIC_RELAXED) & need) == need;
+}
+
 static struct vm_area* area_new(const uint64_t start, const uint64_t end, const uint32_t prot, const uint32_t flags)
 {
     struct vm_area* a = malloc_safe(sizeof(struct vm_area));
@@ -128,7 +143,7 @@ static void queue_dirty(struct vm_space* vm, const struct vm_area* a, const uint
                         const bool clear)
 {
     for (uint64_t va = start; va < end; va += PAGE_SIZE) {
-        uint64_t* pte = mmu_find_pte(vm->page_map, va);
+        uint64_t* pte = pte_at(vm, va);
         if (!pte || !(*pte & PTE_FRAME) || !(*pte & PTE_DIRTY))
             continue;
         pmm_share_page((void*)(*pte & PTE_FRAME));
@@ -197,7 +212,7 @@ static int range_isolate(struct vm_space* vm, const uint64_t start, const uint64
 static void free_frames(struct vm_space* vm, const uint64_t start, const uint64_t end)
 {
     for (uint64_t va = start; va < end; va += PAGE_SIZE) {
-        uint64_t* pte = mmu_find_pte(vm->page_map, va);
+        uint64_t* pte = pte_at(vm, va);
         if (!pte || !(*pte & MMU_USER) || !(*pte & PTE_FRAME))
             continue;
         free_physical_page((void*)(*pte & PTE_FRAME));
@@ -208,7 +223,7 @@ static void free_frames(struct vm_space* vm, const uint64_t start, const uint64_
 
 static uint64_t* frame_for(struct vm_space* vm, const uint64_t va, const uint32_t prot)
 {
-    uint64_t* pte = mmu_find_pte(vm->page_map, va);
+    uint64_t* pte = pte_at(vm, va);
     if (pte && (*pte & PTE_FRAME))
         return pte;
 
@@ -220,7 +235,7 @@ static uint64_t* frame_for(struct vm_space* vm, const uint64_t va, const uint32_
         free_physical_page(page);
         return nullptr;
     }
-    return mmu_find_pte(vm->page_map, va);
+    return pte_at(vm, va);
 }
 
 static void flush_others(const struct vm_space* vm)
@@ -284,7 +299,7 @@ static struct vm_space* clone_locked(struct vm_space* src)
         area_insert(vm, copy);
 
         for (uint64_t va = a->start; va < a->end; va += PAGE_SIZE) {
-            uint64_t* pte = mmu_find_pte(src->page_map, va);
+            uint64_t* pte = pte_at(src, va);
             if (!pte || !(*pte & PTE_FRAME))
                 continue;
             if (!(a->flags & VMA_SHARED) && !(*pte & PTE_COW)) {
@@ -354,13 +369,15 @@ bool vm_range_free(const struct vm_space* vm, const uint64_t start, const uint64
     return !a || a->start >= end;
 }
 
+// Mappings of a huge page or more start on a huge page boundary, so their aligned interior can fault in huge pages.
 static uint64_t find_gap(const struct vm_space* vm, const size_t len)
 {
-    uint64_t candidate = vm->mmap_base;
+    const uint64_t align = user_huge_pages() && len >= HUGE_PAGE_SIZE ? HUGE_PAGE_SIZE : PAGE_SIZE;
+    uint64_t candidate = (vm->mmap_base + align - 1) & ~(align - 1);
     for (const struct vm_area* a = area_at_or_after(vm, candidate); a; a = area_next(a)) {
         if (a->start >= candidate + len)
             break;
-        candidate = a->end;
+        candidate = (a->end + align - 1) & ~(align - 1);
     }
     return candidate + len <= USER_STACK_TOP - USER_STACK_LIMIT ? candidate : 0;
 }
@@ -447,7 +464,7 @@ static int protect_locked(struct vm_space* vm, const uint64_t addr, const size_t
             continue;
         a->prot = prot;
         for (uint64_t va = a->start; va < a->end; va += PAGE_SIZE) {
-            uint64_t* pte = mmu_find_pte(vm->page_map, va);
+            uint64_t* pte = pte_at(vm, va);
             if (!pte || !(*pte & PTE_FRAME))
                 continue;
             *pte = pte_with_prot(*pte, prot);
@@ -501,7 +518,7 @@ static int insert_frame_locked(struct vm_space* vm, const uint64_t va, const uin
     const struct vm_area* a = vm_find(vm, va);
     if (!a || (va & ~PAGE_MASK))
         return -EFAULT;
-    const uint64_t* pte = mmu_find_pte(vm->page_map, va);
+    const uint64_t* pte = pte_at(vm, va);
     const uint64_t old = pte ? *pte & PTE_FRAME : 0;
     if (map_page_in(vm->page_map, va, frame, pte_flags(a->prot)) < 0)
         return -ENOMEM;
@@ -550,7 +567,7 @@ static int move_locked(struct vm_space* vm, const uint64_t old_addr, const size_
 
     uint64_t off = 0;
     for (; off < len; off += PAGE_SIZE) {
-        uint64_t* pte = mmu_find_pte(vm->page_map, old_addr + off);
+        uint64_t* pte = pte_at(vm, old_addr + off);
         if (!pte || !(*pte & PTE_FRAME))
             continue;
         if (map_page_in(vm->page_map, new_addr + off, *pte & PTE_FRAME, *pte & ~PTE_FRAME) < 0)
@@ -560,10 +577,10 @@ static int move_locked(struct vm_space* vm, const uint64_t old_addr, const size_
     }
     if (off < len) {
         for (uint64_t back = 0; back < off; back += PAGE_SIZE) {
-            uint64_t* pte = mmu_find_pte(vm->page_map, new_addr + back);
+            uint64_t* pte = pte_at(vm, new_addr + back);
             if (!pte || !(*pte & PTE_FRAME))
                 continue;
-            *mmu_find_pte(vm->page_map, old_addr + back) = *pte;
+            *pte_at(vm, old_addr + back) = *pte;
             *pte = 0;
             invalidate(new_addr + back);
         }
@@ -650,6 +667,22 @@ static int remap_fixed_locked(struct vm_space* vm, const uint64_t old_addr, size
     return err;
 }
 
+static bool map_huge(const struct vm_space* vm, const struct vm_area* a, const uint64_t va)
+{
+    const uint64_t base = va & HUGE_PAGE_MASK;
+    if (!user_huge_pages() || a->file || (a->flags & VMA_SHARED) || base < a->start || base + HUGE_PAGE_SIZE > a->end)
+        return false;
+    void* frames = alloc_physical_pages_aligned(PAGES_PER_HUGE_PAGE, PAGES_PER_HUGE_PAGE);
+    if (!frames)
+        return false;
+    memset(phys_to_virt((uint64_t)frames), 0, HUGE_PAGE_SIZE);
+    if (mmu_map_huge(vm->page_map, base, (uint64_t)frames, pte_flags(a->prot)) < 0) {
+        free_physical_pages(frames, PAGES_PER_HUGE_PAGE);
+        return false;
+    }
+    return true;
+}
+
 static bool fault_locked(struct vm_space* vm, const uint64_t addr, const bool write)
 {
     const struct vm_area* a = vm_find(vm, addr);
@@ -657,12 +690,15 @@ static bool fault_locked(struct vm_space* vm, const uint64_t addr, const bool wr
         return false;
 
     const uint64_t va = addr & PAGE_MASK;
-    uint64_t* pte = mmu_find_pte(vm->page_map, va);
-    if (pte && (*pte & MMU_PRESENT) && (!write || (*pte & MMU_WRITABLE))) {
+    bool huge;
+    const uint64_t* leaf = mmu_find_leaf(vm->page_map, va, &huge);
+    if (leaf && (*leaf & MMU_PRESENT) && (!write || (*leaf & MMU_WRITABLE))) {
         invalidate(va);
         return true;
     }
-    pte = frame_for(vm, va, a->prot);
+    if (!leaf && map_huge(vm, a, va))
+        return true;
+    uint64_t* pte = frame_for(vm, va, a->prot);
     if (!pte || (write && (*pte & PTE_COW) && !cow_break(vm, va, pte)))
         return false;
     *pte = pte_with_prot(*pte, a->prot);
@@ -686,8 +722,7 @@ static bool populate_locked(struct vm_space* vm, const uint64_t addr, const size
             if (!a || !(a->prot & need))
                 return false;
         }
-        const uint64_t* pte = mmu_find_pte(vm->page_map, va);
-        if (pte && (*pte & MMU_PRESENT) && (!write || (*pte & MMU_WRITABLE)))
+        if (leaf_allows(vm, va, MMU_PRESENT | (write ? MMU_WRITABLE : 0)))
             continue;
         if (!fault_locked(vm, va, write))
             return false;
@@ -722,10 +757,11 @@ static int write_locked(struct vm_space* vm, uint64_t addr, const void* src, siz
 
 uint64_t vm_translate(const struct vm_space* vm, const uint64_t addr)
 {
-    const uint64_t* pte = mmu_find_pte(vm->page_map, addr & PAGE_MASK);
-    if (!pte || !(*pte & PTE_FRAME))
+    bool huge;
+    const uint64_t* leaf = mmu_find_leaf(vm->page_map, addr & PAGE_MASK, &huge);
+    if (!leaf || !(*leaf & PTE_FRAME))
         return 0;
-    return (*pte & PTE_FRAME) | (addr & ~PAGE_MASK);
+    return mmu_leaf_frame(*leaf, huge, addr) | (addr & ~PAGE_MASK);
 }
 
 int vm_map(struct vm_space* vm, const uint64_t addr, const size_t len, const uint32_t prot, const uint32_t flags,
@@ -838,8 +874,7 @@ static bool populate_fast(const struct vm_space* vm, const uint64_t addr, const 
 {
     const uint64_t need = MMU_PRESENT | MMU_USER | (write ? MMU_WRITABLE : 0);
     for (uint64_t va = addr & PAGE_MASK; va < end; va += PAGE_SIZE) {
-        const uint64_t* pte = mmu_find_pte(vm->page_map, va);
-        if (!pte || (__atomic_load_n(pte, __ATOMIC_RELAXED) & need) != need)
+        if (!leaf_allows(vm, va, need))
             return false;
     }
     return true;

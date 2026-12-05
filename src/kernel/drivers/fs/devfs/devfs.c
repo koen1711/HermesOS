@@ -5,6 +5,7 @@
 #include <hardware/memory/alloc.h>
 #include <utils/random/random.h>
 #include <utils/str/str.h>
+#include <drivers/stats/kstat.h>
 #include <os/errno.h>
 
 #define DEV_ID(major, minor) (((major) << 8) | (minor))
@@ -222,6 +223,9 @@ static struct dev_entry entries[] = {
     { "stdin", &stdin_inode },
     { "stdout", &stdout_inode },
     { "stderr", &stderr_inode },
+#ifdef HERMES_KSTAT
+    { "kstat", &kstat_inode },
+#endif
 };
 
 #define ENTRY_COUNT (sizeof(entries) / sizeof(entries[0]))

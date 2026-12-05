@@ -30,6 +30,9 @@ int netisr_queue_flow(enum netisr_proto proto, struct netbuf* nb, uint32_t hash)
 
 void netisr_poll();
 void netisr_softintr();
+void netisr_start();
+bool netisr_owns_cpu(int cpu);
+void netisr_poll_forever();
 int netisr_register_poller(netisr_poller_t poller);
 void netisr_rx_schedule();
 bool netisr_wanted();
