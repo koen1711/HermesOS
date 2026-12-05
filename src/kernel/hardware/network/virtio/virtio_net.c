@@ -1,4 +1,5 @@
 #include "virtio_net.h"
+#include <drivers/net/core/net_config.h>
 
 #include <drivers/net/core/netbuf.h>
 #include <drivers/net/core/netif.h>
@@ -20,17 +21,25 @@
 
 #define VIRTIO_NET_LEGACY_ID 0x1000
 
+#define VNET_F_CSUM          (1u << 0)
 #define VNET_F_GUEST_CSUM    (1u << 1)
 #define VNET_F_MAC           (1u << 5)
+#define VNET_F_GUEST_TSO4    (1u << 7)
+#define VNET_F_GUEST_TSO6    (1u << 8)
+#define VNET_F_HOST_TSO4     (1u << 11)
+#define VNET_F_MRG_RXBUF     (1u << 15)
 #define VNET_F_STATUS        (1u << 16)
 
 #define VNET_S_LINK_UP       1
 #define VNET_HDR_F_NEEDS_CSUM 1
 #define VNET_HDR_F_DATA_VALID 2
+#define VNET_HDR_GSO_TCPV4   1
 
 #define VNET_RXQ             0
 #define VNET_TXQ             1
-#define VNET_BUF_SIZE        2048
+#define VNET_RX_MAX_BUFS     64
+#define VNET_TX_SEGS         64
+#define VNET_TSO_MAX_LEN     (ETH_HEADER_LEN + 65535u)
 #define VNET_MAX_DEVS        4
 #define VNET_TX_BATCH        32
 #define VNET_TX_OWNER_ROUNDS 4
@@ -43,6 +52,7 @@ struct vnet_hdr {
     uint16_t gso_size;
     uint16_t csum_start;
     uint16_t csum_offset;
+    uint16_t num_buffers;
 } __attribute__((packed));
 
 struct vnet_device {
@@ -52,8 +62,13 @@ struct vnet_device {
 
     struct virtqueue rxq;
     struct virtqueue txq;
-    uint8_t* rx_bufs;
-    uint8_t* tx_bufs;
+    struct netbuf** rx_nb;
+    struct netbuf** tx_nb;
+    struct vnet_hdr* tx_hdrs;
+    struct vring_desc* tx_ind;
+    uint16_t hdr_len;
+    uint16_t tx_max_frags;
+    bool mrg;
 
     spinlock_t rx_lock;
     bool rx_sched;
@@ -73,54 +88,105 @@ struct vnet_device {
 static struct vnet_device* vnet_devs[VNET_MAX_DEVS];
 static uint32_t vnet_pollers;
 
-static uint8_t* vnet_buf(uint8_t* pool, const uint16_t slot)
+static void vnet_rx_post(struct vnet_device* dev, struct netbuf* nb)
 {
-    return pool + (uint64_t)slot * VNET_BUF_SIZE;
+    nb->next = nb->next_pkt = nullptr;
+    nb->data = nb->buf + NETBUF_HEADROOM;
+    nb->len = nb->pkt_len = 0;
+    nb->flags = NETBUF_PKTHDR;
+    nb->rcvif = nullptr;
+    nb->csum_flags = 0;
+    nb->gso_size = 0;
+    const struct virtio_buf buf = {virt_to_phys(nb->data), (uint32_t)(nb->buf_size - NETBUF_HEADROOM), true};
+    dev->rx_nb[virtqueue_add(&dev->rxq, &buf, 1)] = nb;
 }
 
-static void vnet_rx_post(struct vnet_device* dev)
+static void vnet_rx_repost(struct vnet_device* dev, struct netbuf* chain)
 {
-    const uint16_t slot = dev->rxq.free_head;
-    const struct virtio_buf buf = {virt_to_phys(vnet_buf(dev->rx_bufs, slot)), VNET_BUF_SIZE, true};
-    virtqueue_add(&dev->rxq, &buf, 1);
+    while (chain) {
+        struct netbuf* next = chain->next;
+        vnet_rx_post(dev, chain);
+        chain = next;
+    }
+}
+
+static bool vnet_rx_refill(struct vnet_device* dev, struct netbuf* chain, const uint32_t count)
+{
+    struct netbuf* fresh = nullptr;
+    for (uint32_t got = 0; got < count; got++) {
+        struct netbuf* nb = netbuf_alloc_cluster(true);
+        if (!nb) {
+            netbuf_free_chain(fresh);
+            vnet_rx_repost(dev, chain);
+            return false;
+        }
+        nb->next = fresh;
+        fresh = nb;
+    }
+    vnet_rx_repost(dev, fresh);
+    return true;
+}
+
+static struct netbuf* vnet_rx_take(struct vnet_device* dev, uint32_t* len)
+{
+    uint16_t head;
+    if (!virtqueue_get(&dev->rxq, &head, len))
+        return nullptr;
+    struct netbuf* nb = dev->rx_nb[head];
+    dev->rx_nb[head] = nullptr;
+    if (nb && *len > nb->buf_size - NETBUF_HEADROOM)
+        *len = 0;
+    return nb;
 }
 
 static unsigned vnet_rx(struct vnet_device* dev, const unsigned budget)
 {
     struct netif* nif = dev->nif;
     unsigned done = 0;
-    uint16_t head;
     uint32_t len;
+    struct netbuf* nb;
 
     uint64_t flags;
     spinlock_acquire_irqsave(&dev->rx_lock, &flags);
-    while (done < budget && virtqueue_get(&dev->rxq, &head, &len)) {
-        const uint8_t* buf = vnet_buf(dev->rx_bufs, head);
-        const auto hdr = (const struct vnet_hdr*)buf;
-        const uint8_t* frame = buf + sizeof(struct vnet_hdr);
+    while (done < budget && (nb = vnet_rx_take(dev, &len))) {
         done++;
-
-        if (len < sizeof(struct vnet_hdr) + ETH_HEADER_LEN || len > VNET_BUF_SIZE) {
-            nif->stats.rx_errors++;
-        } else {
-            const uint32_t flen = len - sizeof(struct vnet_hdr);
-            struct netbuf* nb = netbuf_alloc(true);
-            if (nb && netbuf_append(nb, frame, flen)) {
-                nb->rcvif = nif;
-                if (frame[0] & 1)
-                    nb->flags |= frame[0] == 0xFF && frame[1] == 0xFF && frame[2] == 0xFF ? NETBUF_BCAST : NETBUF_MCAST;
-                if (hdr->flags & (VNET_HDR_F_NEEDS_CSUM | VNET_HDR_F_DATA_VALID))
-                    nb->csum_flags |= NETBUF_CSUM_L4_VALID;
-                nif->stats.rx_packets++;
-                nif->stats.rx_bytes += flen;
-                netif_input(nif, nb);
-            } else {
-                if (nb)
-                    netbuf_free_chain(nb);
-                nif->stats.rx_dropped++;
-            }
+        const struct vnet_hdr hdr = *(const struct vnet_hdr*)nb->data;
+        const uint32_t nbufs = dev->mrg ? hdr.num_buffers : 1;
+        bool bad = len < dev->hdr_len + ETH_HEADER_LEN || nbufs == 0 || nbufs > VNET_RX_MAX_BUFS;
+        nb->data += dev->hdr_len;
+        nb->len = bad ? 0 : len - dev->hdr_len;
+        size_t total = nb->len;
+        uint32_t count = 1;
+        for (struct netbuf* last = nb; !bad && count < nbufs; count++) {
+            struct netbuf* b = vnet_rx_take(dev, &len);
+            if (!b)
+                break;
+            b->flags &= ~NETBUF_PKTHDR;
+            b->len = len;
+            total += len;
+            last->next = b;
+            last = b;
         }
-        vnet_rx_post(dev);
+        if (bad || count < nbufs) {
+            nif->stats.rx_errors++;
+            vnet_rx_repost(dev, nb);
+            continue;
+        }
+
+        const uint8_t* frame = nb->data;
+        nb->pkt_len = total;
+        nb->rcvif = nif;
+        if (frame[0] & 1)
+            nb->flags |= frame[0] == 0xFF && frame[1] == 0xFF && frame[2] == 0xFF ? NETBUF_BCAST : NETBUF_MCAST;
+        if (hdr.flags & (VNET_HDR_F_NEEDS_CSUM | VNET_HDR_F_DATA_VALID))
+            nb->csum_flags |= NETBUF_CSUM_L4_VALID;
+        if (!vnet_rx_refill(dev, nb, count)) {
+            nif->stats.rx_dropped++;
+            continue;
+        }
+        nif->stats.rx_packets++;
+        nif->stats.rx_bytes += total;
+        netif_input(nif, nb);
     }
     if (done)
         virtqueue_kick(&dev->rxq);
@@ -269,24 +335,63 @@ static void vnet_upgrade_all()
 static void vnet_tx_reclaim(struct vnet_device* dev)
 {
     uint16_t head;
-    while (virtqueue_get(&dev->txq, &head, nullptr)) {}
+    while (virtqueue_get(&dev->txq, &head, nullptr)) {
+        netbuf_free_chain(dev->tx_nb[head]);
+        dev->tx_nb[head] = nullptr;
+    }
+}
+
+static uint32_t vnet_tx_frags(const struct netbuf* nb)
+{
+    uint32_t n = 0;
+    for (const struct netbuf* b = nb; b; b = b->next)
+        n += b->len != 0;
+    return n;
+}
+
+static bool vnet_tx_fits(const struct vnet_device* dev, const struct netbuf* nb)
+{
+    return dev->txq.num_free >= (dev->tx_ind ? 1 : 1 + vnet_tx_frags(nb));
+}
+
+static void vnet_tx_fill_hdr(const struct netbuf* nb, struct vnet_hdr* hdr)
+{
+    memset(hdr, 0, sizeof(*hdr));
+    if (!(nb->csum_flags & NETBUF_CSUM_L4_TX))
+        return;
+    hdr->flags = VNET_HDR_F_NEEDS_CSUM;
+    hdr->csum_start = ETH_HEADER_LEN + nb->l4_offset;
+    hdr->csum_offset = nb->csum_off;
+    if (nb->gso_size) {
+        uint8_t data_off;
+        netbuf_copydata(nb, hdr->csum_start + 12u, 1, &data_off);
+        hdr->gso_type = VNET_HDR_GSO_TCPV4;
+        hdr->gso_size = nb->gso_size;
+        hdr->hdr_len = (uint16_t)(hdr->csum_start + (data_off >> 4) * 4u);
+    }
 }
 
 static void vnet_tx_enqueue(struct vnet_device* dev, struct netbuf* nb)
 {
     struct netif* nif = dev->nif;
-    size_t length = 0;
-    for (const struct netbuf* b = nb; b; b = b->next)
-        length += b->len;
-
     const uint16_t slot = dev->txq.free_head;
-    uint8_t* buf = vnet_buf(dev->tx_bufs, slot);
-    memset(buf, 0, sizeof(struct vnet_hdr));
-    netbuf_copydata(nb, 0, length, buf + sizeof(struct vnet_hdr));
-    netbuf_free_chain(nb);
+    struct vnet_hdr* hdr = &dev->tx_hdrs[slot];
+    vnet_tx_fill_hdr(nb, hdr);
 
-    const struct virtio_buf vb = {virt_to_phys(buf), (uint32_t)(sizeof(struct vnet_hdr) + length), false};
-    virtqueue_add(&dev->txq, &vb, 1);
+    struct virtio_buf bufs[VNET_TX_SEGS];
+    bufs[0] = (struct virtio_buf){virt_to_phys(hdr), dev->hdr_len, false};
+    uint16_t n = 1;
+    size_t length = 0;
+    for (const struct netbuf* b = nb; b; b = b->next) {
+        if (!b->len)
+            continue;
+        bufs[n++] = (struct virtio_buf){virt_to_phys(b->data), (uint32_t)b->len, false};
+        length += b->len;
+    }
+
+    const int head = dev->tx_ind ? virtqueue_add_indirect(&dev->txq, &dev->tx_ind[slot * VNET_TX_SEGS], bufs, n)
+                                 : virtqueue_add(&dev->txq, bufs, n);
+    dev->tx_nb[head] = nb;
     nif->stats.tx_packets++;
     nif->stats.tx_bytes += length;
 }
@@ -300,7 +405,7 @@ static void vnet_tx_intr(struct vnet_device* dev, const bool on)
 static void vnet_tx_drain_backlog(struct vnet_device* dev)
 {
     for (;;) {
-        while (dev->tx_backlog && dev->txq.num_free) {
+        while (dev->tx_backlog && vnet_tx_fits(dev, dev->tx_backlog)) {
             struct netbuf* nb = dev->tx_backlog;
             dev->tx_backlog = nb->next_pkt;
             nb->next_pkt = nullptr;
@@ -373,10 +478,19 @@ static int vnet_transmit(struct netif* nif, struct netbuf* nb)
     size_t length = 0;
     for (const struct netbuf* b = nb; b; b = b->next)
         length += b->len;
-    if (length == 0 || length > ETH_MAX_LEN) {
+    if (length == 0 || length > (nb->gso_size ? VNET_TSO_MAX_LEN : ETH_MAX_LEN)) {
         netbuf_free_chain(nb);
         nif->stats.tx_errors++;
         return -EMSGSIZE;
+    }
+    if (vnet_tx_frags(nb) > dev->tx_max_frags) {
+        struct netbuf* flat = netbuf_dup(nb);
+        netbuf_free_chain(nb);
+        if (!flat) {
+            nif->stats.tx_dropped++;
+            return -ENOBUFS;
+        }
+        nb = flat;
     }
 
     if (!netif_tx_admit(nif, __atomic_load_n(&dev->tx_pending_count, __ATOMIC_RELAXED)
@@ -454,13 +568,52 @@ static const struct netif_ops vnet_netif_ops = {
     .poll = vnet_poll,
 };
 
-static uint8_t* vnet_alloc_pool(const uint16_t slots)
+static void* vnet_alloc_pool(const uint64_t size)
 {
-    const uint64_t bytes = PAGE_ALIGN_UP((uint64_t)slots * VNET_BUF_SIZE);
-    uint8_t* pool = alloc_kernel_pages(bytes / PAGE_SIZE);
+    const uint64_t bytes = PAGE_ALIGN_UP(size);
+    void* pool = alloc_kernel_pages(bytes / PAGE_SIZE);
     if (pool)
         memset(pool, 0, bytes);
     return pool;
+}
+
+static uint32_t vnet_wanted_features(const struct virtio_device* vdev)
+{
+    const uint32_t host = virtio_host_features(vdev);
+    uint32_t wanted = VNET_F_MAC | VNET_F_STATUS | VNET_F_MRG_RXBUF | VIRTIO_F_ANY_LAYOUT | VIRTIO_RING_F_EVENT_IDX
+        | VIRTIO_RING_F_INDIRECT_DESC;
+    if (!net_offload())
+        return wanted;
+    wanted |= VNET_F_GUEST_CSUM;
+    if (host & VNET_F_CSUM)
+        wanted |= VNET_F_CSUM | VNET_F_HOST_TSO4;
+    if ((host & (VNET_F_GUEST_CSUM | VNET_F_MRG_RXBUF)) == (VNET_F_GUEST_CSUM | VNET_F_MRG_RXBUF))
+        wanted |= VNET_F_GUEST_TSO4 | VNET_F_GUEST_TSO6;
+    return wanted;
+}
+
+static bool vnet_alloc_queues(struct vnet_device* dev)
+{
+    const uint16_t rx = dev->rxq.size, tx = dev->txq.size;
+    dev->rx_nb = malloc_safe(rx * sizeof(struct netbuf*));
+    dev->tx_nb = malloc_safe(tx * sizeof(struct netbuf*));
+    dev->tx_hdrs = vnet_alloc_pool(tx * sizeof(struct vnet_hdr));
+    if (!dev->rx_nb || !dev->tx_nb || !dev->tx_hdrs)
+        return false;
+    if (dev->vdev.features & VIRTIO_RING_F_INDIRECT_DESC) {
+        dev->tx_ind = vnet_alloc_pool((uint64_t)tx * VNET_TX_SEGS * sizeof(struct vring_desc));
+        if (!dev->tx_ind)
+            return false;
+    }
+    dev->tx_max_frags = dev->tx_ind || tx >= VNET_TX_SEGS ? VNET_TX_SEGS - 1 : tx - 1;
+
+    for (uint16_t i = 0; i < rx; i++) {
+        struct netbuf* nb = netbuf_alloc_cluster(true);
+        if (!nb)
+            return i != 0;
+        vnet_rx_post(dev, nb);
+    }
+    return true;
 }
 
 static void vnet_probe(const pci_address addr)
@@ -483,11 +636,11 @@ static void vnet_probe(const pci_address addr)
     callout_init(&dev->tx_kick);
     dev->tx_kick.mpsafe = true;
 
-    const uint32_t features =
-        virtio_negotiate(&dev->vdev, VNET_F_MAC | VNET_F_STATUS | VNET_F_GUEST_CSUM | VIRTIO_F_ANY_LAYOUT | VIRTIO_RING_F_EVENT_IDX);
+    const uint32_t features = virtio_negotiate(&dev->vdev, vnet_wanted_features(&dev->vdev));
+    dev->mrg = features & VNET_F_MRG_RXBUF;
+    dev->hdr_len = dev->mrg ? sizeof(struct vnet_hdr) : sizeof(struct vnet_hdr) - sizeof(uint16_t);
     if (!(features & VIRTIO_F_ANY_LAYOUT) || !virtqueue_setup(&dev->vdev, &dev->rxq, VNET_RXQ)
-        || !virtqueue_setup(&dev->vdev, &dev->txq, VNET_TXQ)
-        || !(dev->rx_bufs = vnet_alloc_pool(dev->rxq.size)) || !(dev->tx_bufs = vnet_alloc_pool(dev->txq.size))) {
+        || !virtqueue_setup(&dev->vdev, &dev->txq, VNET_TXQ) || !vnet_alloc_queues(dev)) {
         virtio_fail(&dev->vdev);
         terminal_printf("virtio-net: setup failed\n");
         return;
@@ -496,8 +649,6 @@ static void vnet_probe(const pci_address addr)
     for (int i = 0; i < ETH_ADDR_LEN; i++)
         dev->mac[i] = features & VNET_F_MAC ? virtio_config_u8(&dev->vdev, (uint16_t)i) : (uint8_t)(i ? 0x00 : 0x02);
 
-    while (dev->rxq.num_free)
-        vnet_rx_post(dev);
     virtqueue_intr_disable(&dev->txq);
 
     struct netif* nif = netif_alloc(NETIF_TYPE_ETHERNET, "vtnet");
@@ -507,6 +658,10 @@ static void vnet_probe(const pci_address addr)
     }
     nif->softc = dev;
     nif->ops = &vnet_netif_ops;
+    if (features & VNET_F_CSUM)
+        nif->hwassist |= NETIF_CAP_TXCSUM;
+    if ((features & VNET_F_HOST_TSO4) && dev->tx_max_frags == VNET_TX_SEGS - 1)
+        nif->hwassist |= NETIF_CAP_TSO4;
     dev->nif = nif;
 
     if (dev->vdev.irq >= IRQ_ISA_LINES || irq_register_handler_mpsafe(dev->vdev.irq, vnet_interrupt, dev) != 0) {
@@ -522,9 +677,9 @@ static void vnet_probe(const pci_address addr)
     netif_link_state_change(nif, vnet_link_up(dev) ? NETIF_LINK_UP : NETIF_LINK_DOWN);
     __atomic_store_n(&vnet_devs[index], dev, __ATOMIC_SEQ_CST);
     __atomic_store_n(&dev->rx_sched, true, __ATOMIC_SEQ_CST);
-    terminal_printf("virtio-net%d: %02x:%02x:%02x:%02x:%02x:%02x, queues %u/%u, %s %u\n", index, dev->mac[0],
-                    dev->mac[1], dev->mac[2], dev->mac[3], dev->mac[4], dev->mac[5], dev->rxq.size, dev->txq.size,
-                    "irq", dev->vdev.irq);
+    terminal_printf("virtio-net%d: %02x:%02x:%02x:%02x:%02x:%02x, queues %u/%u, irq %u, features %08x\n", index,
+                    dev->mac[0], dev->mac[1], dev->mac[2], dev->mac[3], dev->mac[4], dev->mac[5], dev->rxq.size,
+                    dev->txq.size, dev->vdev.irq, features);
 }
 
 void virtio_net_initialize()

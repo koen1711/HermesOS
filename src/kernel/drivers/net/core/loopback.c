@@ -1,4 +1,5 @@
 #include <drivers/net/core/loopback.h>
+#include <drivers/net/core/net_config.h>
 
 #include <drivers/net/core/netif.h>
 #include <drivers/net/core/netbuf.h>
@@ -19,6 +20,7 @@ static int loopback_queue(struct netif* nif, struct netbuf* nb, const enum netis
     nif->stats.rx_bytes += nb->pkt_len;
     nb->rcvif = nif;
     nb->flags &= ~(NETBUF_BCAST | NETBUF_MCAST);
+    netbuf_csum_local(nb);
     return netisr_queue(proto, nb);
 }
 
@@ -73,6 +75,7 @@ void loopback_initialize()
     nif->ops = &loopback_ops;
     nif->output = loopback_output;
     nif->mtu = LOOPBACK_MTU;
+    nif->hwassist = net_offload() ? NETIF_CAP_TXCSUM | NETIF_CAP_TSO4 | NETIF_CAP_TSO6 : 0;
     nif->flags |= NETIF_LOOPBACK | NETIF_MULTICAST;
     netif_attach(nif);
     netif_up(nif);

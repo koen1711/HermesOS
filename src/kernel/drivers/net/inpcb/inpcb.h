@@ -85,6 +85,8 @@ int inpcb_select_source(const struct in6_addr* dst, struct in6_addr* out);
 uint16_t inpcb_l4_checksum(const struct netbuf* nb, size_t offset, size_t len, uint8_t proto,
                            const struct in6_addr* src, const struct in6_addr* dst);
 
+uint16_t inpcb_l4_pseudo(size_t len, uint8_t proto, const struct in6_addr* src, const struct in6_addr* dst);
+
 int inpcb_ip_output(const struct inpcb* inp, struct netbuf* nb, uint8_t proto,
                     const struct in6_addr* src, const struct in6_addr* dst);
 

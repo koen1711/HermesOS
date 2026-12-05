@@ -911,6 +911,7 @@ static int ipv6_output_via(struct netbuf* nb, const struct in6_addr* src, const 
     nb->l4_offset = IPV6_HEADER_LEN;
 
     if (local) {
+        netbuf_csum_local(nb);
         nb->rcvif = nif;
         return netisr_queue(NETISR_IPV6, nb);
     }
@@ -918,6 +919,9 @@ static int ipv6_output_via(struct netbuf* nb, const struct in6_addr* src, const 
     uint32_t mtu = nd && nd->link_mtu ? nd->link_mtu : nif->mtu;
     if (route_mtu && route_mtu < mtu)
         mtu = route_mtu;
+    nb->gso_size = 0;
+    if (nb->pkt_len > mtu || !(nif->hwassist & NETIF_CAP_TXCSUM))
+        netbuf_csum_finish(nb);
     if (nb->pkt_len <= mtu)
         return nif->output(nif, nb, next_hop, AF_INET6);
     if (flags & IPV6_OUTPUT_DONTFRAG) {

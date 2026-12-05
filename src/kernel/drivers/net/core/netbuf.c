@@ -6,6 +6,8 @@
 #include <hardware/smp/smp.h>
 #include <utils/str/str.h>
 #include <utils/sync/spinlock.h>
+#include <drivers/net/core/byteorder.h>
+#include <drivers/net/core/checksum.h>
 
 void netbuf_initialize()
 {
@@ -182,6 +184,8 @@ static void netbuf_move_pkthdr(struct netbuf* to, struct netbuf* from)
     to->csum_flags = from->csum_flags;
     to->l3_offset = from->l3_offset;
     to->l4_offset = from->l4_offset;
+    to->csum_off = from->csum_off;
+    to->gso_size = from->gso_size;
     from->flags &= ~NETBUF_PKTHDR;
     from->next_pkt = nullptr;
 }
@@ -384,6 +388,8 @@ struct netbuf* netbuf_dup(const struct netbuf* nb)
     copy->csum_flags = nb->csum_flags;
     copy->l3_offset = nb->l3_offset;
     copy->l4_offset = nb->l4_offset;
+    copy->csum_off = nb->csum_off;
+    copy->gso_size = nb->gso_size;
     return copy;
 }
 
@@ -432,4 +438,20 @@ void netbuf_cat(struct netbuf* nb, struct netbuf* tail)
     last->next = tail;
     tail->flags &= ~NETBUF_PKTHDR;
     tail->next_pkt = nullptr;
+}
+
+void netbuf_csum_finish(struct netbuf* nb)
+{
+    if (!(nb->csum_flags & NETBUF_CSUM_L4_TX))
+        return;
+    nb->csum_flags &= ~NETBUF_CSUM_L4_TX;
+    const uint16_t sum = htons(inet_checksum_netbuf(nb, nb->l4_offset, nb->pkt_len - nb->l4_offset));
+    netbuf_copyback(nb, nb->l4_offset + nb->csum_off, sizeof(sum), &sum);
+}
+
+void netbuf_csum_local(struct netbuf* nb)
+{
+    if (nb->csum_flags & NETBUF_CSUM_L4_TX)
+        nb->csum_flags = (nb->csum_flags & ~NETBUF_CSUM_L4_TX) | NETBUF_CSUM_L4_VALID;
+    nb->gso_size = 0;
 }

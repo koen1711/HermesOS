@@ -160,14 +160,19 @@ bool pmm_page_shared(void* page) {
     return shared;
 }
 
-static void* take_pages(const size_t count) {
+static void* take_pages(const size_t count, const size_t align) {
     uint64_t flags;
     spinlock_acquire_irqsave(&pmm_lock, &flags);
     const size_t last = (direct_map_ready() ? total_words : boot_words) * 64;
     size_t run = 0;
     for (size_t page = low_hint * 64; page < last; page++) {
-        run = TEST_BIT(physical_pages, page) ? 0 : run + 1;
-        if (run == count) {
+        if (TEST_BIT(physical_pages, page)) {
+            run = 0;
+            continue;
+        }
+        if (run == 0 && page % align)
+            continue;
+        if (++run == count) {
             const size_t first = page + 1 - count;
             for (size_t i = first; i <= page; i++) {
                 SET_BIT(physical_pages, i);
@@ -180,11 +185,15 @@ static void* take_pages(const size_t count) {
     return nullptr;
 }
 
-void* alloc_physical_pages(const size_t count) {
-    if (count == 0) return nullptr;
-    void* first = take_pages(count);
-    if (!first && pcache_reclaim(RECLAIM_BATCH + count)) first = take_pages(count);
+void* alloc_physical_pages_aligned(const size_t count, const size_t align) {
+    if (count == 0 || align == 0) return nullptr;
+    void* first = take_pages(count, align);
+    if (!first && pcache_reclaim(RECLAIM_BATCH + count)) first = take_pages(count, align);
     return first;
+}
+
+void* alloc_physical_pages(const size_t count) {
+    return alloc_physical_pages_aligned(count, 1);
 }
 
 void free_physical_pages(void* first, const size_t count) {

@@ -14,6 +14,7 @@
 #include <hardware/memory/vm.h>
 #include <hardware/smp/lapic.h>
 #include <hardware/smp/smp.h>
+#include <drivers/stats/kstat.h>
 
 #include "mode.h"
 #include "pic/pic.h"
@@ -103,6 +104,7 @@ static bool resolve_page_fault(const interrupt_context* context)
 {
     uint64_t cr2;
     asm volatile("mov %%cr2, %0" : "=r"(cr2));
+    kstat_inc(KSTAT_page_faults);
     const process_t* current = scheduler_get()->current;
     return current != nullptr && current->vm != nullptr && vm_fault(current->vm, cr2, context->error_code & 2);
 }

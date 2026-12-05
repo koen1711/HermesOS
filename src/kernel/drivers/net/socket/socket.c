@@ -1,4 +1,5 @@
 #include <drivers/net/socket/socket.h>
+#include <drivers/net/core/net_config.h>
 #include <drivers/net/socket/socket_syscalls.h>
 
 #include <drivers/net/socket/protosw.h>
@@ -757,7 +758,7 @@ void sock_release(struct socket* so)
 
 bool sock_mpsafe(const struct socket* so)
 {
-    return so->proto->flags & PR_MPSAFE;
+    return !net_giant_lock() && so->proto->flags & PR_MPSAFE;
 }
 
 void sock_wakeup(struct socket* so, const uint32_t events)

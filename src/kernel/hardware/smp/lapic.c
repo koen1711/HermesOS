@@ -2,6 +2,7 @@
 
 #include <hardware/memory/mmu.h>
 #include <hardware/smp/smp.h>
+#include <hardware/cpu/msr.h>
 #include <hardware/timer/tsc.h>
 
 enum lapic_register {
@@ -43,18 +44,6 @@ static volatile uint32_t* lapic;
 static uint32_t timer_count;
 static bool x2apic;
 static bool pv_eoi;
-
-static uint64_t rdmsr(const uint32_t msr)
-{
-    uint32_t lo, hi;
-    asm volatile("rdmsr" : "=a"(lo), "=d"(hi) : "c"(msr));
-    return (uint64_t)hi << 32 | lo;
-}
-
-static void wrmsr(const uint32_t msr, const uint64_t value)
-{
-    asm volatile("wrmsr" : : "c"(msr), "a"((uint32_t)value), "d"((uint32_t)(value >> 32)) : "memory");
-}
 
 static bool x2apic_supported()
 {
@@ -152,11 +141,12 @@ uint32_t lapic_id()
 void lapic_eoi()
 {
     if (pv_eoi) {
-        struct cpu* cpu = cpu_this();
-        if (cpu->pv_eoi & KVM_PV_EOI_ENABLED) {
-            cpu->pv_eoi = 0;
+        // Test and clear in one instruction: a VM exit between a separate read and write lets KVM clear the flag
+        // without doing the EOI, and then neither side acknowledges the interrupt
+        bool pending;
+        asm volatile("btrl $0, %1" : "=@ccc"(pending), "+m"(cpu_this()->pv_eoi) : : "memory");
+        if (pending)
             return;
-        }
     }
     lapic_write(LAPIC_EOI, 0);
 }

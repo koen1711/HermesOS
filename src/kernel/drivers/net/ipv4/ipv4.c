@@ -1,4 +1,5 @@
 #include <drivers/net/ipv4/ipv4.h>
+#include <drivers/net/core/net_config.h>
 
 #include <drivers/net/core/netif.h>
 #include <drivers/net/core/netbuf.h>
@@ -6,6 +7,7 @@
 #include <drivers/net/core/route.h>
 #include <drivers/net/core/checksum.h>
 #include <drivers/net/core/byteorder.h>
+#include <drivers/net/tcp/tcp.h>
 #include <drivers/timer/callout.h>
 #include <hardware/memory/alloc.h>
 #include <utils/sync/spinlock.h>
@@ -18,6 +20,7 @@
 #define IPV4_REASSEMBLE_TIMEOUT_S 60
 #define IPV4_REASSEMBLE_MAX_QUEUES 16
 #define IPV4_REASSEMBLE_MAX_FRAGS 64
+#define IPV4_GSO_TAILROOM    64
 
 static ipv4_proto_input_t protocols[256];
 static uint16_t next_id;
@@ -103,7 +106,10 @@ void ipv4_initialize()
     dlist_init(&all_addrs);
     spinlock_init(&addr_lock, "ipv4_addr");
     netisr_register(NETISR_IP, ipv4_input, IPV4_INPUT_QUEUE_LEN);
-    netisr_register_mpsafe(NETISR_TCP4, ipv4_input, IPV4_INPUT_QUEUE_LEN);
+    if (net_giant_lock())
+        netisr_register(NETISR_TCP4, ipv4_input, IPV4_INPUT_QUEUE_LEN);
+    else
+        netisr_register_mpsafe(NETISR_TCP4, ipv4_input, IPV4_INPUT_QUEUE_LEN);
     callout_init(&reassemble_callout);
     callout_reset(&reassemble_callout, ticks_hz(), ipv4_reassemble_timer, nullptr);
 }
@@ -709,6 +715,110 @@ fail:
     return -ENOBUFS;
 }
 
+
+static int ipv4_xmit(struct netif* nif, struct netbuf* nb, const struct in_addr* next_hop, uint32_t mtu);
+
+static bool ipv4_gso_take(struct netbuf** rest, struct netbuf* seg, size_t want)
+{
+    struct netbuf* last = seg;
+    while (want) {
+        struct netbuf* b = *rest;
+        if (!b)
+            return false;
+        if (!b->len) {
+            *rest = b->next;
+            netbuf_free(b);
+            continue;
+        }
+        if (b->len <= want) {
+            *rest = b->next;
+            b->next = nullptr;
+            b->flags &= ~NETBUF_PKTHDR;
+            last->next = b;
+            last = b;
+            want -= b->len;
+            continue;
+        }
+        if (!netbuf_append(seg, b->data, want))
+            return false;
+        while (last->next)
+            last = last->next;
+        b->data += want;
+        b->len -= want;
+        want = 0;
+    }
+    return true;
+}
+
+static int ipv4_gso_output(struct netif* nif, struct netbuf* nb, const struct in_addr* next_hop, const uint32_t mtu)
+{
+    const size_t iphl = nb->l4_offset;
+    uint8_t hdr[IPV4_MAX_HEADER_LEN + TCP_MAX_HEADER_LEN];
+    netbuf_copydata(nb, 0, iphl + TCP_HEADER_LEN, hdr);
+    const size_t thl = (size_t)(hdr[iphl + 12] >> 4) * 4;
+    const size_t hl = iphl + thl;
+    const size_t gso = nb->gso_size;
+    if (thl < TCP_HEADER_LEN || nb->pkt_len <= hl || ((const struct ipv4_header*)hdr)->protocol != IPPROTO_TCP) {
+        netbuf_free_chain(nb);
+        return -EINVAL;
+    }
+
+    if ((nif->hwassist & NETIF_CAP_TSO4) && hl + gso <= mtu)
+        return nif->output(nif, nb, next_hop, AF_INET);
+
+    netbuf_copydata(nb, 0, hl, hdr);
+    const uint32_t csum_flags = nb->csum_flags;
+    const uint16_t csum_off = nb->csum_off;
+    struct netif* rcvif = nb->rcvif;
+    size_t left = nb->pkt_len - hl;
+    netbuf_adj(nb, (ssize_t)hl);
+    struct netbuf* rest = nb;
+
+    const auto ip = (struct ipv4_header*)hdr;
+    const auto th = (struct tcp_header*)(hdr + iphl);
+    const uint8_t tcp_flags = th->flags;
+    tcp_seq seq = ntohl(th->seq);
+    int result = 0;
+
+    while (left) {
+        const size_t n = left < gso ? left : gso;
+        left -= n;
+        struct netbuf* seg = netbuf_alloc(true);
+        if (!seg) {
+            result = -ENOBUFS;
+            break;
+        }
+        ip->total_len = htons((uint16_t)(hl + n));
+        ip->id = htons(__atomic_fetch_add(&next_id, 1, __ATOMIC_RELAXED));
+        ip->checksum = 0;
+        ip->checksum = ipv4_header_checksum(hdr, iphl);
+        th->seq = htonl(seq);
+        th->flags = left ? tcp_flags & ~(TH_FIN | TH_PUSH) : tcp_flags;
+        th->checksum = htons((uint16_t)inet_pseudo_checksum4(ip->src, ip->dst, IPPROTO_TCP, (uint16_t)(thl + n)));
+        seq += (uint32_t)n;
+
+        seg->data = seg->buf + seg->buf_size - hl - IPV4_GSO_TAILROOM;
+        memcpy(seg->data, hdr, hl);
+        seg->len = hl;
+        if (!ipv4_gso_take(&rest, seg, n)) {
+            netbuf_free_chain(seg);
+            result = -ENOBUFS;
+            break;
+        }
+        seg->pkt_len = hl + n;
+        seg->rcvif = rcvif;
+        seg->csum_flags = csum_flags;
+        seg->csum_off = csum_off;
+        seg->l3_offset = 0;
+        seg->l4_offset = (uint16_t)iphl;
+        result = ipv4_xmit(nif, seg, next_hop, mtu);
+        if (result < 0)
+            break;
+    }
+    netbuf_free_chain(rest);
+    return result;
+}
+
 static int ipv4_output_via(struct netbuf* nb, struct in_addr src, const struct in_addr dst, const uint8_t protocol,
                            const struct ipv4_options* opts, const uint32_t flags, const struct route_nexthop* nh,
                            const bool bcast_limited)
@@ -775,6 +885,7 @@ static int ipv4_output_via(struct netbuf* nb, struct in_addr src, const struct i
     nb->l4_offset = (uint16_t)header_len;
 
     if (ipv4_is_local(dst)) {
+        netbuf_csum_local(nb);
         nb->rcvif = nif;
         return netisr_queue(NETISR_IP, nb);
     }
@@ -782,8 +893,18 @@ static int ipv4_output_via(struct netbuf* nb, struct in_addr src, const struct i
     const struct in_addr next_hop = nh->gw4.s_addr != INADDR_ANY ? nh->gw4 : dst;
     const uint32_t mtu = nh->mtu && nh->mtu < nif->mtu ? nh->mtu : nif->mtu;
 
+    if (nb->gso_size && nb->pkt_len > mtu)
+        return ipv4_gso_output(nif, nb, &next_hop, mtu);
+    nb->gso_size = 0;
+    return ipv4_xmit(nif, nb, &next_hop, mtu);
+}
+
+static int ipv4_xmit(struct netif* nif, struct netbuf* nb, const struct in_addr* next_hop, const uint32_t mtu)
+{
+    if (nb->pkt_len > mtu || !(nif->hwassist & NETIF_CAP_TXCSUM))
+        netbuf_csum_finish(nb);
     if (nb->pkt_len <= mtu)
-        return nif->output(nif, nb, &next_hop, AF_INET);
+        return nif->output(nif, nb, next_hop, AF_INET);
 
     struct ipv4_header ip;
     netbuf_copydata(nb, 0, sizeof(ip), &ip);
@@ -799,7 +920,7 @@ static int ipv4_output_via(struct netbuf* nb, struct in_addr src, const struct i
     while (frags) {
         struct netbuf* next = frags->next_pkt;
         frags->next_pkt = nullptr;
-        const int r = nif->output(nif, frags, &next_hop, AF_INET);
+        const int r = nif->output(nif, frags, next_hop, AF_INET);
         if (r < 0 && result == 0)
             result = r;
         frags = next;

@@ -14,6 +14,8 @@
 #include <os/errno.h>
 
 #define TCP_MAXWIN 65535u
+#define TCP_GSO_MAX_BYTES (65535u - IPV4_MAX_HEADER_LEN - TCP_MAX_HEADER_LEN)
+#define TCP_GSO_MAX_SEGS 44u
 
 static const uint8_t tcp_outflags[] = {
     [TCPS_CLOSED] = TH_RST | TH_ACK,
@@ -167,6 +169,16 @@ static uint32_t tcp_max_payload(const struct tcpcb* tp, const size_t optlen)
     return max < TCP_MAX_PAYLOAD ? max : TCP_MAX_PAYLOAD;
 }
 
+static uint32_t tcp_gso_limit(const struct tcpcb* tp, const uint32_t maxseg)
+{
+    if (!tp->tso || (tp->t_flags & TF_FORCEDATA))
+        return maxseg;
+    uint32_t segs = TCP_GSO_MAX_BYTES / maxseg;
+    if (segs > TCP_GSO_MAX_SEGS)
+        segs = TCP_GSO_MAX_SEGS;
+    return segs > 1 ? segs * maxseg : maxseg;
+}
+
 static bool tcp_plan_sack_rxmit(const struct tcpcb* tp, const uint32_t maxseg, struct tcp_txplan* tx)
 {
     if (!tcp_in_sack_recovery(tp))
@@ -189,7 +201,8 @@ static bool tcp_plan_sack_rxmit(const struct tcpcb* tp, const uint32_t maxseg, s
     return true;
 }
 
-static void tcp_plan_data(const struct tcpcb* tp, const uint32_t sb_cc, const uint32_t maxseg, struct tcp_txplan* tx)
+static void tcp_plan_data(const struct tcpcb* tp, const uint32_t sb_cc, const uint32_t maxseg, const uint32_t limit,
+                          struct tcp_txplan* tx)
 {
     if (!TCPS_HAVEESTABLISHED(tp->state))
         return;
@@ -197,8 +210,10 @@ static void tcp_plan_data(const struct tcpcb* tp, const uint32_t sb_cc, const ui
     const uint32_t end = sb_cc < win ? sb_cc : win;
     tx->off = tp->snd_nxt - tp->snd_una;
     tx->len = end > tx->off ? end - tx->off : 0;
+    if (tx->len > limit)
+        tx->len = limit;
     if (tx->len > maxseg)
-        tx->len = maxseg;
+        tx->len -= tx->len % maxseg;
 }
 
 static void tcp_plan_fin(const struct tcpcb* tp, const uint32_t sb_cc, struct tcp_txplan* tx)
@@ -275,7 +290,9 @@ static int tcp_checksum_and_send(const struct inpcb* inp, struct netbuf* nb,
                                  const struct in6_addr* src, const struct in6_addr* dst)
 {
     const auto th = (struct tcp_header*)nb->data;
-    th->checksum = htons(inpcb_l4_checksum(nb, 0, nb->len, IPPROTO_TCP, src, dst));
+    th->checksum = htons(inpcb_l4_pseudo(nb->pkt_len, IPPROTO_TCP, src, dst));
+    nb->csum_flags |= NETBUF_CSUM_L4_TX;
+    nb->csum_off = offsetof(struct tcp_header, checksum);
     TCPSTAT_INC(sndtotal);
     return inpcb_ip_output(inp, nb, IPPROTO_TCP, src, dst);
 }
@@ -306,10 +323,37 @@ static bool tcp_tx_blocked(struct tcpcb* tp)
     return false;
 }
 
-static struct netbuf* tcp_build_segment(const struct tcpcb* tp, const struct tcp_txplan* tx,
-                                        const uint8_t* opt, const size_t optlen, const uint32_t win)
+static void tcp_copy_payload(const struct socket* so, const uint32_t off, const uint32_t len, uint8_t* out)
 {
-    struct netbuf* nb = netbuf_alloc_cluster(true);
+    const size_t copied = sockbuf_copy(&so->snd, off, len, out);
+    if (copied < len)
+        memset(out + copied, 0, len - copied);
+}
+
+static bool tcp_build_gso_payload(const struct socket* so, const struct tcp_txplan* tx, const uint32_t maxseg,
+                                  struct netbuf* nb)
+{
+    struct netbuf* last = nb;
+    for (uint32_t done = 0; done < tx->len; done += maxseg) {
+        const uint32_t n = tx->len - done < maxseg ? tx->len - done : maxseg;
+        struct netbuf* c = netbuf_alloc_cluster(false);
+        if (!c)
+            return false;
+        tcp_copy_payload(so, tx->off + done, n, c->data);
+        c->len = n;
+        last->next = c;
+        last = c;
+    }
+    nb->gso_size = (uint16_t)maxseg;
+    return true;
+}
+
+static struct netbuf* tcp_build_segment(const struct tcpcb* tp, const struct tcp_txplan* tx,
+                                        const uint8_t* opt, const size_t optlen, const uint32_t win,
+                                        const uint32_t maxseg)
+{
+    const bool gso = tx->len > maxseg;
+    struct netbuf* nb = gso ? netbuf_alloc(true) : netbuf_alloc_cluster(true);
     if (!nb)
         return nullptr;
 
@@ -319,12 +363,18 @@ static struct netbuf* tcp_build_segment(const struct tcpcb* tp, const struct tcp
     tcp_fill_header(th, inp->lport, inp->fport, tx->seq, tp->rcv_nxt, tx->flags,
                     tcp_window_field(tp, win, tx->flags), hlen);
     memcpy(th + 1, opt, optlen);
-    if (tx->len) {
-        const size_t copied = sockbuf_copy(&inp->socket->snd, tx->off, tx->len, nb->data + hlen);
-        if (copied < tx->len)
-            memset(nb->data + hlen + copied, 0, tx->len - copied);
+    nb->pkt_len = hlen + tx->len;
+    if (gso) {
+        nb->len = hlen;
+        if (!tcp_build_gso_payload(inp->socket, tx, maxseg, nb)) {
+            netbuf_free_chain(nb);
+            return nullptr;
+        }
+        return nb;
     }
-    nb->len = nb->pkt_len = hlen + tx->len;
+    if (tx->len)
+        tcp_copy_payload(inp->socket, tx->off, tx->len, nb->data + hlen);
+    nb->len = nb->pkt_len;
     return nb;
 }
 
@@ -393,7 +443,7 @@ static int tcp_output_once(struct tcpcb* tp)
     const uint32_t maxseg = tcp_max_payload(tp, optlen);
 
     if (!tcp_plan_sack_rxmit(tp, maxseg, &tx))
-        tcp_plan_data(tp, sb_cc, maxseg, &tx);
+        tcp_plan_data(tp, sb_cc, maxseg, tcp_gso_limit(tp, maxseg), &tx);
     tcp_plan_fin(tp, sb_cc, &tx);
 
     if (!tcp_should_send(tp, sb_cc, maxseg, &tx)) {
@@ -402,7 +452,7 @@ static int tcp_output_once(struct tcpcb* tp)
     }
 
     const uint32_t win = tcp_rcv_window(tp);
-    struct netbuf* nb = tcp_build_segment(tp, &tx, opt, optlen, win);
+    struct netbuf* nb = tcp_build_segment(tp, &tx, opt, optlen, win, maxseg);
     if (!nb)
         return -ENOBUFS;
     const uint32_t gen = netif_tx_generation();
@@ -413,7 +463,7 @@ static int tcp_output_once(struct tcpcb* tp)
     tcp_count_send(tp, &tx);
     tcp_after_send(tp, &tx, win);
 
-    const bool full = tx.len == maxseg || tx.sack_rxmit;
+    const bool full = tx.len >= maxseg || tx.sack_rxmit;
     return full && !(tx.flags & TH_RST) && !(tp->t_flags & TF_FORCEDATA);
 }
 

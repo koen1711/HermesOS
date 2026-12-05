@@ -87,6 +87,9 @@ typedef struct {
     uint32_t groups[PROC_MAX_GROUPS];
     int group_count;
     uint64_t affinity;
+    int last_cpu;
+    bool has_run;
+    uint64_t ready_since;
     int tty;
     uint8_t fpu_state[512] __attribute__((aligned(16)));
 } process_t;

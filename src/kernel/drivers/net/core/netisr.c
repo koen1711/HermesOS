@@ -7,11 +7,15 @@
 #include <hardware/smp/smp.h>
 #include <drivers/scheduler/process.h>
 #include <hardware/timer/tsc.h>
+#include <drivers/stats/kstat.h>
+#include <drivers/net/core/netisr_mode.h>
 #include <os/errno.h>
 
 #define NETISR_POLL_BUDGET 64
 #define NETISR_SOFTINTR_BUDGET 256
+#ifndef NETISR_FLOWS
 #define NETISR_FLOWS 8
+#endif
 #define NETISR_RX_BUDGET 128
 #ifndef NETISR_IDLE_POLL_US
 #define NETISR_IDLE_POLL_US 30
@@ -39,6 +43,9 @@ struct netisr_proto_state {
 static struct netisr_proto_state protos[NETISR_MAX];
 static netisr_poller_t pollers[NETISR_MAX_POLLERS];
 static bool rx_wanted;
+static process_t* netisr_thread;
+static bool thread_kicked;
+static int poll_cpu = -1;
 static uint64_t netisr_mask __attribute__((aligned(64)));
 
 static void netisr_queue_init(const int proto, const uint32_t i, const uint32_t queue_len)
@@ -245,25 +252,52 @@ void netisr_unregister_poller(const netisr_poller_t poller)
     }
 }
 
-bool netisr_wanted()
+static bool work_waiting()
 {
     return __atomic_load_n(&rx_wanted, __ATOMIC_ACQUIRE) || netisr_pending();
+}
+
+static bool work_taken_elsewhere()
+{
+    return __atomic_load_n(&netisr_thread, __ATOMIC_ACQUIRE) || __atomic_load_n(&poll_cpu, __ATOMIC_ACQUIRE) >= 0;
+}
+
+// Whether an idle CPU should run the softint for network work: never when the thread or the polling CPU takes it.
+bool netisr_wanted()
+{
+    return !work_taken_elsewhere() && work_waiting();
+}
+
+static void kick_thread()
+{
+    process_t* thread = __atomic_load_n(&netisr_thread, __ATOMIC_ACQUIRE);
+    if (thread && !__atomic_exchange_n(&thread_kicked, true, __ATOMIC_ACQ_REL))
+        process_poll_kick(thread);
 }
 
 void netisr_rx_schedule()
 {
     __atomic_store_n(&rx_wanted, true, __ATOMIC_RELEASE);
+    kick_thread();
 }
 
-void netisr_softintr()
+static unsigned run_pollers(const unsigned budget, const bool arm)
 {
-    const process_t* current = scheduler_get()->current;
-    if (current && current->pid != IDLE_PROC_PID
-        && (__atomic_load_n(&rx_wanted, __ATOMIC_ACQUIRE) || netisr_pending()) && process_kick_idle_other())
-        return;
+    unsigned got = 0;
+    for (int i = 0; i < NETISR_MAX_POLLERS; i++) {
+        const netisr_poller_t poller = __atomic_load_n(&pollers[i], __ATOMIC_ACQUIRE);
+        if (poller && got < budget)
+            got += poller(budget - got, arm);
+    }
+    return got;
+}
 
+// One budget's worth of RX and protocol work. An idle CPU keeps polling for NETISR_IDLE_POLL_US after the last packet
+// before it re-arms interrupts. Returns whether work was left over.
+static bool netisr_run(const bool idle)
+{
     __atomic_store_n(&rx_wanted, false, __ATOMIC_RELAXED);
-    const bool idle = !current || current->pid == IDLE_PROC_PID;
+    const uint64_t started = kstat_clock();
     unsigned polled = 0;
     unsigned drained = 0;
     uint64_t deadline = 0;
@@ -272,12 +306,7 @@ void netisr_softintr()
     bool arm = !idle;
     bool more;
     for (;;) {
-        unsigned got = 0;
-        for (int i = 0; i < NETISR_MAX_POLLERS; i++) {
-            const netisr_poller_t poller = __atomic_load_n(&pollers[i], __ATOMIC_ACQUIRE);
-            if (poller && polled + got < NETISR_RX_BUDGET)
-                got += poller(NETISR_RX_BUDGET - polled - got, arm);
-        }
+        const unsigned got = run_pollers(NETISR_RX_BUDGET - polled, arm);
         polled += got;
         drained += netisr_drain(NETISR_SOFTINTR_BUDGET - drained);
         if (polled >= NETISR_RX_BUDGET || drained >= NETISR_SOFTINTR_BUDGET) {
@@ -296,7 +325,69 @@ void netisr_softintr()
         else
             asm volatile("pause");
     }
-    if (more) {
+    if (polled || drained) {
+        kstat_inc(KSTAT_netisr_runs);
+        kstat_add_since(KSTAT_netisr_tsc, started);
+    }
+    return more;
+}
+
+static void netisr_thread_main(void* arg)
+{
+    (void)arg;
+    for (;;) {
+        __atomic_store_n(&thread_kicked, false, __ATOMIC_RELEASE);
+        if (netisr_run(false))
+            process_yield();
+        else
+            process_sleep_poll(nullptr, 0);
+    }
+}
+
+bool netisr_owns_cpu(const int cpu)
+{
+    return netisr_mode() == NETISR_MODE_POLL && cpu == __atomic_load_n(&poll_cpu, __ATOMIC_ACQUIRE);
+}
+
+void netisr_poll_forever()
+{
+    asm volatile("sti" : : : "memory");
+    for (;;) {
+        const uint64_t started = kstat_clock();
+        const unsigned work = run_pollers(NETISR_RX_BUDGET, false) + netisr_drain(NETISR_SOFTINTR_BUDGET);
+        if (work) {
+            kstat_inc(KSTAT_netisr_runs);
+            kstat_add_since(KSTAT_netisr_tsc, started);
+        } else {
+            asm volatile("pause");
+        }
+    }
+}
+
+void netisr_start()
+{
+    if (netisr_mode() == NETISR_MODE_THREAD) {
+        __atomic_store_n(&netisr_thread, process_create_kernel(netisr_thread_main, nullptr), __ATOMIC_RELEASE);
+    } else if (netisr_mode() == NETISR_MODE_POLL && cpu_count() > 1) {
+        __atomic_store_n(&poll_cpu, cpu_count() - 1, __ATOMIC_RELEASE);
+        smp_kick(cpu_count() - 1);
+    }
+}
+
+void netisr_softintr()
+{
+    if (work_taken_elsewhere()) {
+        if (work_waiting())
+            kick_thread();
+        return;
+    }
+
+    const process_t* current = scheduler_get()->current;
+    if (current && current->pid != IDLE_PROC_PID
+        && (__atomic_load_n(&rx_wanted, __ATOMIC_ACQUIRE) || netisr_pending()) && process_kick_idle_other())
+        return;
+
+    if (netisr_run(!current || current->pid == IDLE_PROC_PID)) {
         __atomic_store_n(&rx_wanted, true, __ATOMIC_RELEASE);
         process_kick_idle_other();
     }

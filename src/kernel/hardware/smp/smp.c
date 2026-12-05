@@ -2,6 +2,7 @@
 
 #include "acpi.h"
 #include "lapic.h"
+#include <hardware/cpu/msr.h>
 #include <hardware/gdt/tss.h>
 #include <hardware/interrupts/interrupts.h>
 #include <hardware/interrupts/irq.h>
@@ -17,7 +18,9 @@
 
 #define AP_TRAMPOLINE_BASE 0x8000
 #define AP_STARTUP_TIMEOUT_US 200000
-#define AP_TIMER_HZ 1000
+#ifndef HERMES_SCHED_HZ
+#define HERMES_SCHED_HZ 1000
+#endif
 
 #define MSR_GS_BASE 0xC0000101
 #define MSR_KERNEL_GS_BASE 0xC0000102
@@ -42,11 +45,6 @@ static struct {
     uint16_t size;
     uint64_t address;
 } __attribute__((packed)) kernel_gdtr, kernel_idtr;
-
-static void wrmsr(const uint32_t msr, const uint64_t value)
-{
-    asm volatile("wrmsr" : : "c"(msr), "a"((uint32_t)value), "d"((uint32_t)(value >> 32)));
-}
 
 static void cpu_install(struct cpu* cpu)
 {
@@ -315,7 +313,7 @@ void smp_initialize()
     const bool locked = kernel_lock_enter();
     lapic_enable(false);
     if (found > 1)
-        lapic_timer_calibrate(AP_TIMER_HZ);
+        lapic_timer_calibrate(HERMES_SCHED_HZ);
     const uint32_t bsp = lapic_id();
     cpus[0].apic_id = bsp;
 

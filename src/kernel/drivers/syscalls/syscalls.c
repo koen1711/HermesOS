@@ -6,12 +6,15 @@
 #include <drivers/scheduler/futex.h>
 #include <drivers/scheduler/signal.h>
 #include <drivers/fs/vfs/vfs.h>
+#include <drivers/fs/vfs/vfs_model.h>
 #include <drivers/net/socket/socket_syscalls.h>
 #include <drivers/net/socket/socket_file.h>
 #include <drivers/net/core/netif.h>
 #include <drivers/net/core/netisr.h>
 #include <drivers/net/socket/socket.h>
 #include <hardware/smp/smp.h>
+#include <hardware/cpu/msr.h>
+#include <drivers/stats/kstat.h>
 #include <os/errno.h>
 #include <hardware/interrupts/mode.h>
 #include <hardware/interrupts/panic.h>
@@ -30,18 +33,6 @@
 
 extern void irq_interrupt_syscall();
 extern void syscall_entry();
-
-static uint64_t rdmsr(const uint32_t msr)
-{
-    uint32_t lo, hi;
-    asm volatile("rdmsr" : "=a"(lo), "=d"(hi) : "c"(msr));
-    return (uint64_t)hi << 32 | lo;
-}
-
-static void wrmsr(const uint32_t msr, const uint64_t value)
-{
-    asm volatile("wrmsr" : : "c"(msr), "a"((uint32_t)value), "d"((uint32_t)(value >> 32)));
-}
 
 void syscalls_cpu_initialize()
 {
@@ -107,8 +98,14 @@ static long socket_syscall(const interrupt_context* c)
             return sys_listen(fd, (int)c->rsi);
         case SYSCALL_SOCKETPAIR:
             return sys_socketpair((int)c->rdi, (int)c->rsi, (int)c->rdx, (int*)c->r10);
-        default:
-            return -ENOSYS;
+        default: {
+            const struct file_s* f = fd_get(fd);
+            if (f == nullptr)
+                return -EBADF;
+            if (f->node->fops != &socket_fops)
+                return -ENOTSOCK;
+            return socket_syscall_pinned(c, f->node->private_data);
+        }
     }
 }
 
@@ -620,8 +617,9 @@ void handle_syscall(interrupt_context* context)
     }
     current->syscall_nr = (int64_t)context->rax;
     current->frame = context;
+    kstat_inc(KSTAT_syscalls);
 
-    if (socket_rw_fast(context) || socket_call_fast(context))
+    if (vfs_direct_sockets() && (socket_rw_fast(context) || socket_call_fast(context)))
         return;
 
     bool locked = false;

@@ -42,6 +42,10 @@ struct netbuf {
     uint32_t csum_flags;
     uint16_t l3_offset;
     uint16_t l4_offset;
+    // NETBUF_CSUM_L4_TX: the field at l4_offset + csum_off holds the pseudo-header sum, the rest is left to the NIC
+    uint16_t csum_off;
+    // non-zero: a TCP super-packet the NIC or ipv4_output cuts into gso_size payload pieces
+    uint16_t gso_size;
 };
 
 void netbuf_initialize();
@@ -60,6 +64,8 @@ bool netbuf_append(struct netbuf* nb, const void* data, size_t len);
 void netbuf_copydata(const struct netbuf* nb, size_t offset, size_t len, void* out);
 bool netbuf_copyback(struct netbuf* nb, size_t offset, size_t len, const void* data);
 struct netbuf* netbuf_dup(const struct netbuf* nb);
+void netbuf_csum_finish(struct netbuf* nb);
+void netbuf_csum_local(struct netbuf* nb);
 struct netbuf* netbuf_split(struct netbuf* nb, size_t offset);
 void netbuf_cat(struct netbuf* nb, struct netbuf* tail);
 

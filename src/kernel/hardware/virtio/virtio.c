@@ -189,6 +189,14 @@ bool virtqueue_setup(struct virtio_device* dev, struct virtqueue* vq, const uint
     return true;
 }
 
+static void virtqueue_publish(struct virtqueue* vq, const uint16_t head)
+{
+    const uint16_t idx = vq->avail->idx;
+    vq->avail->ring[idx % vq->size] = head;
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    vq->avail->idx = (uint16_t)(idx + 1);
+}
+
 int virtqueue_add(struct virtqueue* vq, const struct virtio_buf* bufs, const uint16_t count)
 {
     if (count == 0 || vq->num_free < count)
@@ -205,11 +213,29 @@ int virtqueue_add(struct virtqueue* vq, const struct virtio_buf* bufs, const uin
     }
     vq->free_head = vq->desc[cur].next;
     vq->num_free -= count;
+    virtqueue_publish(vq, head);
+    return head;
+}
 
-    const uint16_t idx = vq->avail->idx;
-    vq->avail->ring[idx % vq->size] = head;
-    __atomic_thread_fence(__ATOMIC_SEQ_CST);
-    vq->avail->idx = (uint16_t)(idx + 1);
+int virtqueue_add_indirect(struct virtqueue* vq, struct vring_desc* table, const struct virtio_buf* bufs,
+                           const uint16_t count)
+{
+    if (count == 0 || vq->num_free == 0)
+        return -1;
+    for (uint16_t i = 0; i < count; i++) {
+        table[i].addr = bufs[i].addr;
+        table[i].len = bufs[i].len;
+        table[i].flags = (bufs[i].write ? VRING_DESC_F_WRITE : 0) | (i + 1 < count ? VRING_DESC_F_NEXT : 0);
+        table[i].next = (uint16_t)(i + 1);
+    }
+    const uint16_t head = vq->free_head;
+    struct vring_desc* d = &vq->desc[head];
+    d->addr = virt_to_phys(table);
+    d->len = (uint32_t)count * sizeof(struct vring_desc);
+    d->flags = VRING_DESC_F_INDIRECT;
+    vq->free_head = d->next;
+    vq->num_free--;
+    virtqueue_publish(vq, head);
     return head;
 }
 

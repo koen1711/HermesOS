@@ -37,6 +37,10 @@ uint64_t mmu_kernel_page_map(void);
 uint64_t vmm_alloc_mmio_region(size_t size);
 void vmm_free_mmio_region(uint64_t virt, size_t size);
 uint64_t* mmu_find_pte(uint64_t pml4_addr, uint64_t virtual_addr);
+uint64_t* mmu_find_leaf(uint64_t pml4_addr, uint64_t virtual_addr, bool* huge);
+uint64_t mmu_leaf_frame(uint64_t leaf, bool huge, uint64_t virtual_addr);
+int mmu_split_huge(uint64_t pml4_addr, uint64_t virtual_addr);
+int mmu_map_huge(uint64_t pml4_addr, uint64_t virtual_addr, uint64_t physical_addr, uint64_t flags);
 
 static void switch_vm(uint64_t pml4_addr) {
     asm volatile("mov %0, %%cr3" : : "r"(pml4_addr) : "memory");

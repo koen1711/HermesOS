@@ -16,10 +16,12 @@
 #define VIRTIO_ISR_CONFIG          0x02
 
 #define VIRTIO_F_ANY_LAYOUT        (1u << 27)
+#define VIRTIO_RING_F_INDIRECT_DESC (1u << 28)
 #define VIRTIO_RING_F_EVENT_IDX    (1u << 29)
 
 #define VRING_DESC_F_NEXT          1
 #define VRING_DESC_F_WRITE         2
+#define VRING_DESC_F_INDIRECT      4
 #define VRING_AVAIL_F_NO_INTERRUPT 1
 #define VRING_USED_F_NO_NOTIFY     1
 
@@ -105,6 +107,11 @@ void virtio_msix_disable(struct virtio_device* dev);
 bool virtio_msix_config_vector(const struct virtio_device* dev, uint16_t entry);
 bool virtio_msix_queue_vector(const struct virtio_device* dev, uint16_t queue, uint16_t entry);
 
+static uint32_t virtio_host_features(const struct virtio_device* dev)
+{
+    return port_read_u32(dev->io + VIO_HOST_FEATURES);
+}
+
 static void virtio_driver_ok(const struct virtio_device* dev)
 {
     port_write_u8(dev->io + VIO_STATUS, VIRTIO_STATUS_ACK | VIRTIO_STATUS_DRIVER | VIRTIO_STATUS_DRIVER_OK);
@@ -137,6 +144,8 @@ static uint32_t virtio_config_u32(const struct virtio_device* dev, const uint16_
 
 bool virtqueue_setup(struct virtio_device* dev, struct virtqueue* vq, uint16_t index);
 int virtqueue_add(struct virtqueue* vq, const struct virtio_buf* bufs, uint16_t count);
+int virtqueue_add_indirect(struct virtqueue* vq, struct vring_desc* table, const struct virtio_buf* bufs,
+                           uint16_t count);
 void virtqueue_kick(struct virtqueue* vq);
 
 static bool virtqueue_pending(const struct virtqueue* vq)

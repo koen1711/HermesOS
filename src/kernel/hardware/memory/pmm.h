@@ -15,6 +15,7 @@ void pmm_share_page(void* page);
 bool pmm_page_shared(void* page);
 
 void* alloc_physical_pages(size_t count);
+void* alloc_physical_pages_aligned(size_t count, size_t align);
 void free_physical_pages(void* first, size_t count);
 
 void* alloc_kernel_page(void);
