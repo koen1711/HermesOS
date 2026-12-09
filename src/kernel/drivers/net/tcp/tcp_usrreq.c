@@ -48,6 +48,9 @@ int tcp_attach(struct socket* so, const int proto)
 {
     (void)proto;
     so->snd.hiwat = TCP_SNDBUF_DEFAULT;
+#ifdef TCP_RCVBUF_DEFAULT
+    so->rcv.hiwat = TCP_RCVBUF_DEFAULT;
+#endif
     return tcp_attach_pcb(so);
 }
 

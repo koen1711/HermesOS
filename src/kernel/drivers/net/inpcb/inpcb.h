@@ -7,7 +7,9 @@
 #include <drivers/net/ipv4/ipv4.h>
 #include <drivers/net/ipv6/ipv6.h>
 
+#ifndef INPCB_HASH_SIZE
 #define INPCB_HASH_SIZE      128
+#endif
 #define INPCB_PORT_FIRST     49152
 #define INPCB_PORT_LAST      65535
 

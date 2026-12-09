@@ -43,10 +43,15 @@ static bool use_ioapic;
 
 static uint32_t irq_dest(const uint8_t irq)
 {
+#ifdef HERMES_IRQ_CPU0
+    (void)irq;
+    return cpu_get(0)->apic_id;
+#else
     const int n = cpu_count();
     if (irq == 0 || n <= 1)
         return cpu_get(0)->apic_id;
     return cpu_get(1 + irq % (n - 1))->apic_id;
+#endif
 }
 
 static bool msi_used[IRQ_MAX_LINES];

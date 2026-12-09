@@ -8,6 +8,7 @@
 #include <utils/sync/spinlock.h>
 #include <drivers/net/core/byteorder.h>
 #include <drivers/net/core/checksum.h>
+#include <drivers/net/core/net_config.h>
 
 void netbuf_initialize()
 {
@@ -84,6 +85,13 @@ static void nb_depot_put(const int cls, struct netbuf* chain)
 
 static struct netbuf* netbuf_alloc_sized(const size_t size, const bool pkthdr)
 {
+    if (!netbuf_cache_enabled()) {
+        struct netbuf* nb = malloc(sizeof(struct netbuf) + size);
+        if (!nb)
+            return nullptr;
+        memset(nb, 0, sizeof(struct netbuf));
+        return netbuf_setup(nb, size, pkthdr);
+    }
     const int cls = size == NETBUF_SIZE ? NB_SMALL : NB_CLUSTER;
     const uint64_t flags = irq_save();
     struct nb_cache* cache = &nb_caches[cpu_this()->index].c[cls];
@@ -138,6 +146,10 @@ struct netbuf* netbuf_alloc_packet(const size_t len)
 
 void netbuf_free(struct netbuf* nb)
 {
+    if (!netbuf_cache_enabled()) {
+        free(nb);
+        return;
+    }
     const int cls = nb_class(nb);
     if (cls < 0) {
         free(nb);

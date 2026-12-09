@@ -580,14 +580,21 @@ static void* vnet_alloc_pool(const uint64_t size)
 static uint32_t vnet_wanted_features(const struct virtio_device* vdev)
 {
     const uint32_t host = virtio_host_features(vdev);
-    uint32_t wanted = VNET_F_MAC | VNET_F_STATUS | VNET_F_MRG_RXBUF | VIRTIO_F_ANY_LAYOUT | VIRTIO_RING_F_EVENT_IDX
-        | VIRTIO_RING_F_INDIRECT_DESC;
+    uint32_t wanted = VNET_F_MAC | VNET_F_STATUS | VIRTIO_F_ANY_LAYOUT;
+    if (virtio_net_mrg_rxbuf_enabled())
+        wanted |= VNET_F_MRG_RXBUF;
+    if (virtio_net_event_idx_enabled())
+        wanted |= VIRTIO_RING_F_EVENT_IDX;
+    if (virtio_net_indirect_enabled())
+        wanted |= VIRTIO_RING_F_INDIRECT_DESC;
     if (!net_offload())
         return wanted;
     wanted |= VNET_F_GUEST_CSUM;
     if (host & VNET_F_CSUM)
         wanted |= VNET_F_CSUM | VNET_F_HOST_TSO4;
-    if ((host & (VNET_F_GUEST_CSUM | VNET_F_MRG_RXBUF)) == (VNET_F_GUEST_CSUM | VNET_F_MRG_RXBUF))
+    // Without mergeable buffers a 64 KiB GSO frame would not fit one 2 KiB RX cluster.
+    if (virtio_net_mrg_rxbuf_enabled()
+        && (host & (VNET_F_GUEST_CSUM | VNET_F_MRG_RXBUF)) == (VNET_F_GUEST_CSUM | VNET_F_MRG_RXBUF))
         wanted |= VNET_F_GUEST_TSO4 | VNET_F_GUEST_TSO6;
     return wanted;
 }

@@ -10,6 +10,7 @@
 #include <drivers/net/core/byteorder.h>
 #include <drivers/net/core/netbuf.h>
 #include <drivers/net/core/netif.h>
+#include <drivers/net/core/net_config.h>
 #include <hardware/memory/alloc.h>
 #include <os/errno.h>
 
@@ -104,13 +105,13 @@ static size_t tcp_build_opts(const struct tcpcb* tp, const uint8_t flags, uint8_
     if (flags & TH_SYN) {
         to.flags |= TOF_MSS;
         to.mss = tcp_local_mss(tp);
-        if (offer && (active || (tp->t_flags & TF_RCVD_SCALE))) {
+        if (tcp_wscale_enabled() && offer && (active || (tp->t_flags & TF_RCVD_SCALE))) {
             to.flags |= TOF_SCALE;
             to.wscale = tp->req_rcv_scale;
         }
-        if (offer && (active || (tp->t_flags & TF_SACK_PERMIT)))
+        if (tcp_sack_enabled() && offer && (active || (tp->t_flags & TF_SACK_PERMIT)))
             to.flags |= TOF_SACKPERM;
-        if (offer && (active || (tp->t_flags & TF_RCVD_TSTMP)))
+        if (tcp_timestamps_enabled() && offer && (active || (tp->t_flags & TF_RCVD_TSTMP)))
             to.flags |= TOF_TS;
     } else {
         if (tp->t_flags & TF_RCVD_TSTMP)
@@ -474,7 +475,7 @@ int tcp_output(struct tcpcb* tp)
         return 0;
     }
     const bool idle = tp->snd_max == tp->snd_una;
-    if (idle && TCPS_HAVEESTABLISHED(tp->state) && tp->cc->after_idle &&
+    if (tcp_idle_restart_enabled() && idle && TCPS_HAVEESTABLISHED(tp->state) && tp->cc->after_idle &&
         tcp_now_ms() - tp->t_rcvtime >= tp->rto)
         tp->cc->after_idle(tp);
 

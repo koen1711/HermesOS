@@ -59,11 +59,15 @@ static uint32_t tcp_flight_size(const struct tcpcb* tp)
 
 static uint32_t newreno_initial_window(const struct tcpcb* tp)
 {
+#ifdef HERMES_TCP_IW10
+    return 10 * tp->mss;
+#else
     if (tp->mss > 2190)
         return 2 * tp->mss;
     if (tp->mss > 1095)
         return 3 * tp->mss;
     return 4 * tp->mss;
+#endif
 }
 
 static uint32_t newreno_half_flight(const struct tcpcb* tp)

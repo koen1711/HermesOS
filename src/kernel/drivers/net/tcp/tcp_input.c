@@ -8,11 +8,15 @@
 #include <drivers/net/inpcb/inpcb.h>
 #include <drivers/net/socket/socket.h>
 #include <drivers/net/core/byteorder.h>
+#include <drivers/net/core/net_config.h>
 #include <drivers/net/core/netbuf.h>
 #include <hardware/memory/alloc.h>
 #include <os/errno.h>
 
 #define TCP_PAWS_IDLE_MS (24ull * 24 * 60 * 60 * 1000)  // RFC 7323 5.5
+#ifndef TCP_DUPACK_THRESH
+#define TCP_DUPACK_THRESH 3
+#endif
 
 struct tcp_seg {
     struct tcp_header* th;
@@ -241,17 +245,17 @@ int tcp_reassemble(struct tcpcb* tp, struct tcp_header* th, struct netbuf* nb, c
 static void tcp_apply_syn_opts(struct tcpcb* tp, const struct tcp_opts* to)
 {
     if (!(tp->t_flags & TF_NOOPT)) {
-        if (to->flags & TOF_SCALE) {
+        if (tcp_wscale_enabled() && (to->flags & TOF_SCALE)) {
             tp->t_flags |= TF_RCVD_SCALE;
             tp->snd_scale = to->wscale;
             tp->rcv_scale = tp->req_rcv_scale;
         }
-        if (to->flags & TOF_TS) {
+        if (tcp_timestamps_enabled() && (to->flags & TOF_TS)) {
             tp->t_flags |= TF_RCVD_TSTMP;
             tp->ts_recent = to->ts_val;
             tp->ts_recent_age = tcp_now_ms();
         }
-        if (to->flags & TOF_SACKPERM)
+        if (tcp_sack_enabled() && (to->flags & TOF_SACKPERM))
             tp->t_flags |= TF_SACK_PERMIT;
     }
     tcp_mss_update(tp, (to->flags & TOF_MSS) ? to->mss : 0);
@@ -524,7 +528,7 @@ static void tcp_dupack(struct tcpcb* tp, const struct tcp_seg* seg)
             tp->snd_cwnd += tp->mss;
         return;
     }
-    if (++tp->dupacks == 3 && SEQ_GT(th->ack, tp->snd_recover))
+    if (++tp->dupacks == TCP_DUPACK_THRESH && SEQ_GT(th->ack, tp->snd_recover))
         tcp_enter_recovery(tp);
 }
 
@@ -679,7 +683,7 @@ static void tcp_process_fin(struct tcpcb* tp)
 
 static void tcp_schedule_ack(struct tcpcb* tp, const bool delay)
 {
-    if (!delay || (tp->t_flags & TF_DELACK)) {
+    if (!tcp_delack_enabled() || !delay || (tp->t_flags & TF_DELACK)) {
         tp->t_flags |= TF_ACKNOW;
         return;
     }

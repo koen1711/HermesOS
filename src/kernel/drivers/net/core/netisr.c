@@ -9,14 +9,21 @@
 #include <hardware/timer/tsc.h>
 #include <drivers/stats/kstat.h>
 #include <drivers/net/core/netisr_mode.h>
+#include <drivers/net/core/net_config.h>
 #include <os/errno.h>
 
+#ifdef HERMES_NETISR_BUDGET_SMALL
+#define NETISR_POLL_BUDGET (64 / 8)
+#define NETISR_SOFTINTR_BUDGET (256 / 8)
+#define NETISR_RX_BUDGET (128 / 8)
+#else
 #define NETISR_POLL_BUDGET 64
 #define NETISR_SOFTINTR_BUDGET 256
+#define NETISR_RX_BUDGET 128
+#endif
 #ifndef NETISR_FLOWS
 #define NETISR_FLOWS 8
 #endif
-#define NETISR_RX_BUDGET 128
 #ifndef NETISR_IDLE_POLL_US
 #define NETISR_IDLE_POLL_US 30
 #endif
@@ -383,13 +390,14 @@ void netisr_softintr()
     }
 
     const process_t* current = scheduler_get()->current;
-    if (current && current->pid != IDLE_PROC_PID
+    if (netisr_idle_kick_enabled() && current && current->pid != IDLE_PROC_PID
         && (__atomic_load_n(&rx_wanted, __ATOMIC_ACQUIRE) || netisr_pending()) && process_kick_idle_other())
         return;
 
     if (netisr_run(!current || current->pid == IDLE_PROC_PID)) {
         __atomic_store_n(&rx_wanted, true, __ATOMIC_RELEASE);
-        process_kick_idle_other();
+        if (netisr_idle_kick_enabled())
+            process_kick_idle_other();
     }
 }
 

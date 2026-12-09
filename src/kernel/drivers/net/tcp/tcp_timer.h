@@ -5,7 +5,9 @@
 #include <drivers/net/tcp/tcp_var.h>
 
 
+#ifndef TCP_RTO_MIN_MS
 #define TCP_RTO_MIN_MS     1000
+#endif
 #define TCP_RTO_MAX_MS     60000
 #define TCP_RTO_INITIAL_MS 1000
 #define TCP_MAXRXTSHIFT    12
