@@ -112,29 +112,38 @@ static uint64_t* kernel_pd_for(uint64_t* pml4, const uint64_t virt) {
     return pd;
 }
 
-static void map_kernel_two_mb(uint64_t* pml4, const uint64_t virt, const uint64_t phys) {
+static void map_kernel_two_mb(uint64_t* pml4, const uint64_t virt, const uint64_t phys, const uint64_t global) {
     uint64_t* pd = kernel_pd_for(pml4, virt);
     if (kernel_huge_pages()) {
-        pd[virt >> 21 & 0x1FF] = phys | MMU_PRESENT | MMU_WRITABLE | MMU_PDE_TWO_MB;
+        pd[virt >> 21 & 0x1FF] = phys | MMU_PRESENT | MMU_WRITABLE | MMU_PDE_TWO_MB | global;
         return;
     }
     uint64_t* pt = get_or_create_table(pd, virt >> 21 & 0x1FF, 0);
     if (!pt) panic("Failed to build the kernel page tables", __FILE__, __LINE__);
     for (int i = 0; i < PAGES_PER_HUGE_PAGE; i++)
-        pt[i] = (phys + i * PAGE_SIZE) | MMU_PRESENT | MMU_WRITABLE;
+        pt[i] = (phys + i * PAGE_SIZE) | MMU_PRESENT | MMU_WRITABLE | global;
 }
 
-static void map_kernel_range(uint64_t* pml4, const uint64_t virt, const uint64_t phys, const uint64_t size) {
+static uint64_t kernel_global() {
+#ifdef HERMES_MMU_GLOBAL
+    return MMU_GLOBAL;
+#else
+    return 0;
+#endif
+}
+
+static void map_kernel_range(uint64_t* pml4, const uint64_t virt, const uint64_t phys, const uint64_t size,
+                             const uint64_t global) {
     for (uint64_t off = 0; off < size; off += TWO_MEGABYTES)
-        map_kernel_two_mb(pml4, virt + off, phys + off);
+        map_kernel_two_mb(pml4, virt + off, phys + off, global);
 }
 
 static void setup_kernel_mapping(uint64_t* pml4) {
-    map_kernel_range(pml4, KERNEL_IMAGE_VIRT, KERNEL_IMAGE_PHYS, KERNEL_IMAGE_SIZE);
+    map_kernel_range(pml4, KERNEL_IMAGE_VIRT, KERNEL_IMAGE_PHYS, KERNEL_IMAGE_SIZE, kernel_global());
 }
 
 static void setup_identity_mapping(uint64_t* pml4) {
-    map_kernel_range(pml4, 0, 0, IDENTITY_MAP_SIZE);
+    map_kernel_range(pml4, 0, 0, IDENTITY_MAP_SIZE, 0);
 }
 
 static void setup_device_mappings(void) {
@@ -150,11 +159,16 @@ static void setup_direct_mapping(uint64_t* pml4) {
     for (size_t i = 0; i < count; i++) {
         const uint64_t end = regions[i].addr + regions[i].length;
         for (uint64_t phys = regions[i].addr & ~(TWO_MEGABYTES - 1); phys < end; phys += TWO_MEGABYTES)
-            map_kernel_two_mb(pml4, DIRECT_MAP_BASE + phys, phys);
+            map_kernel_two_mb(pml4, DIRECT_MAP_BASE + phys, phys, kernel_global());
     }
 }
 
 void mmu_cpu_initialize(void) {
+#ifdef HERMES_MMU_GLOBAL
+    uint64_t cr4;
+    asm volatile("mov %%cr4, %0" : "=r"(cr4));
+    asm volatile("mov %0, %%cr4" : : "r"(cr4 | (1ULL << 7)) : "memory");
+#endif
     uint32_t eax = 1, ebx, ecx = 0, edx;
     asm volatile("cpuid" : "+a"(eax), "=b"(ebx), "+c"(ecx), "=d"(edx));
     if (!(edx & CPUID_EDX_PAT)) return;

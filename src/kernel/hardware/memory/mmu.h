@@ -9,6 +9,7 @@
 #define MMU_WRITABLE      0x002
 #define MMU_USER          0x004
 #define MMU_PDE_TWO_MB    0x080
+#define MMU_GLOBAL        0x100
 #define MMU_CACHE_DISABLE 0x010
 #define MMU_WRITE_COMBINE 0x008
 

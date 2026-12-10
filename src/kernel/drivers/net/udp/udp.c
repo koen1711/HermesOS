@@ -7,13 +7,22 @@
 #include <drivers/net/socket/socket.h>
 #include <drivers/net/core/byteorder.h>
 #include <drivers/net/core/netbuf.h>
+#include <drivers/net/core/net_config.h>
+#include <drivers/net/core/route.h>
+#include <drivers/net/ipv4/ipv4.h>
 #include <os/errno.h>
+
+#ifdef HERMES_UDP_MPSAFE
+#define UDP_PR_FLAGS PR_MPSAFE
+#else
+#define UDP_PR_FLAGS 0
+#endif
 
 #define UDP_PROTOSW(dom) {                      \
     .type = SOCK_DGRAM,                         \
     .domain = (dom),                            \
     .protocol = IPPROTO_UDP,                    \
-    .flags = PR_ATOMIC | PR_ADDR,               \
+    .flags = PR_ATOMIC | PR_ADDR | UDP_PR_FLAGS, \
     .pr_attach = udp_attach,                    \
     .pr_detach = udp_detach,                    \
     .pr_bind = udp_bind,                        \
@@ -45,6 +54,18 @@ static void udp_unlock(const uint64_t flags)
 {
     brlock_write_release(&udp_pcbs.lock, flags);
 }
+
+#ifdef HERMES_UDP_MPSAFE
+static void udp_read_lock(uint64_t* flags)
+{
+    brlock_read_acquire(&udp_pcbs.lock, flags);
+}
+
+static void udp_read_unlock(const uint64_t flags)
+{
+    brlock_read_release(&udp_pcbs.lock, flags);
+}
+#endif
 
 static bool udp_validate(struct netbuf* nb, const size_t off, const struct in6_addr* src, const struct in6_addr* dst)
 {
@@ -167,6 +188,31 @@ static void udp_input_packet(struct netbuf* nb, const size_t off, const struct i
     const bool multicast = udp_is_multicast(nb, dst);
 
     uint64_t flags;
+#ifdef HERMES_UDP_MPSAFE
+    if (!multicast) {
+        udp_read_lock(&flags);
+        const struct inpcb* hit = inpcb_lookup(&udp_pcbs, src, sport, dst, dport, true);
+        struct socket* so = hit ? hit->socket : nullptr;
+        const struct inpcb peer = { .flags = hit ? hit->flags : 0 };
+        if (so)
+            sock_hold(so);
+        udp_read_unlock(flags);
+        if (!hit) {
+            udp_port_unreachable(nb, dst);
+            return;
+        }
+        netbuf_adj(nb, off + UDP_HEADER_LEN);
+        if (!so) {
+            netbuf_free_chain(nb);
+            return;
+        }
+        sock_lock(so);
+        udp_deliver_locked(&peer, so, nb, src, sport);
+        sock_unlock(so);
+        sock_release(so);
+        return;
+    }
+#endif
     udp_lock(&flags);
     struct inpcb* inp = multicast ? nullptr : inpcb_lookup(&udp_pcbs, src, sport, dst, dport, true);
     if (!multicast && !inp) {
@@ -231,8 +277,21 @@ static int udp_output_locked(struct inpcb* inp, struct netbuf* nb, const struct 
     if (!err && !inp->lport)
         err = inpcb_bind(inp, nullptr, 0);
     laddr = inp->laddr;
+#ifdef HERMES_UDP_MPSAFE
+    if (!err && inpcb_addr_is_any(&laddr)) {
+        const uint64_t gen = (uint64_t)route_generation() << 32 | ipv4_addr_generation();
+        if (inp->src_cache_gen == (gen | 1ull << 63) && inpcb_addr_equal(&inp->src_cache_dst, &faddr)) {
+            laddr = inp->src_cache_addr;
+        } else if (!(err = inpcb_select_source(&faddr, &laddr))) {
+            inp->src_cache_dst = faddr;
+            inp->src_cache_addr = laddr;
+            inp->src_cache_gen = gen | 1ull << 63;
+        }
+    }
+#else
     if (!err && inpcb_addr_is_any(&laddr))
         err = inpcb_select_source(&faddr, &laddr);
+#endif
     if (!err && nb->pkt_len + UDP_HEADER_LEN > 0xFFFF)
         err = -EMSGSIZE;
     if (err) {
@@ -248,6 +307,14 @@ static int udp_output_locked(struct inpcb* inp, struct netbuf* nb, const struct 
     uh->dst_port = fport;
     uh->length = htons(nb->pkt_len);
     uh->checksum = 0;
+#ifdef HERMES_UDP_MPSAFE
+    if (net_offload() && inpcb_is_v4_mapped(&faddr)) {
+        uh->checksum = htons(inpcb_l4_pseudo(nb->pkt_len, IPPROTO_UDP, &laddr, &faddr));
+        nb->csum_flags |= NETBUF_CSUM_L4_TX;
+        nb->csum_off = offsetof(struct udp_header, checksum);
+        return inpcb_ip_output(inp, nb, IPPROTO_UDP, &laddr, &faddr);
+    }
+#endif
     const uint16_t sum = inpcb_l4_checksum(nb, 0, nb->pkt_len, IPPROTO_UDP, &laddr, &faddr);
     uh->checksum = htons(sum ? sum : 0xFFFF);
     return inpcb_ip_output(inp, nb, IPPROTO_UDP, &laddr, &faddr);
@@ -256,6 +323,14 @@ static int udp_output_locked(struct inpcb* inp, struct netbuf* nb, const struct 
 int udp_output(struct inpcb* inp, struct netbuf* nb, const struct sockaddr* dst, const socklen_t dst_len)
 {
     uint64_t flags;
+#ifdef HERMES_UDP_MPSAFE
+    if (inp->lport) {
+        udp_read_lock(&flags);
+        const int err = udp_output_locked(inp, nb, dst, dst_len);
+        udp_read_unlock(flags);
+        return err;
+    }
+#endif
     udp_lock(&flags);
     const int err = udp_output_locked(inp, nb, dst, dst_len);
     udp_unlock(flags);

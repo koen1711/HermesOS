@@ -237,6 +237,21 @@ static int tcp_reassemble_pull(struct tcpcb* tp)
 
 int tcp_reassemble(struct tcpcb* tp, struct tcp_header* th, struct netbuf* nb, const uint32_t len)
 {
+#ifdef HERMES_TCP_FASTPATH
+    if (th && !tp->reassemble_queue && th->seq == tp->rcv_nxt) {
+        struct socket* so = tp->inp->socket;
+        tp->rcv_nxt += len;
+        TCPSTAT_INC(rcvpack);
+        TCPSTAT_ADD(rcvbyte, len);
+        if (len && so && !(so->state & SS_CANTRCVMORE)) {
+            sockbuf_append(&so->rcv, nb);
+            sock_wakeup(so, VFS_POLLIN);
+        } else {
+            netbuf_free_chain(nb);
+        }
+        return th->flags & TH_FIN;
+    }
+#endif
     if (th)
         tcp_reassemble_insert(tp, th->seq, len, th->flags & TH_FIN, nb);
     return tcp_reassemble_pull(tp);
@@ -579,6 +594,7 @@ static void tcp_new_ack(struct tcpcb* tp, const struct tcp_seg* seg)
     if (!(tp->t_flags & TF_FASTRECOVERY)) {
         tp->dupacks = 0;
         tp->cc->ack_received(tp, acked);
+        tcp_sndbuf_expand(tp);
     } else if (SEQ_LT(ack, tp->snd_recover)) {
         tcp_partial_ack(tp, ack);
     } else {
@@ -595,7 +611,11 @@ static void tcp_new_ack(struct tcpcb* tp, const struct tcp_seg* seg)
     if (ack == tp->snd_max)
         tcp_timer_stop(tp, TCPT_REXMT);
     else if (!tcp_timer_active(tp, TCPT_PERSIST))
+#ifdef HERMES_TCP_FASTPATH
+        tcp_timer_extend_rexmt(tp, tcp_rexmt_ms(tp));
+#else
         tcp_timer_activate(tp, TCPT_REXMT, tcp_rexmt_ms(tp));
+#endif
 }
 
 static enum tcp_ack_result tcp_our_fin_acked(struct tcpcb* tp)
@@ -709,6 +729,8 @@ static bool tcp_process_data(struct tcpcb* tp, struct tcp_seg* seg)
         TCPSTAT_INC(rcvoopack);
     const int fin = tcp_reassemble(tp, th, seg->data, seg->len);
     seg->data = nullptr;
+    if (in_order && seg->len)
+        tcp_rcv_rtt_measure(tp);
     if (seg->len)
         tcp_schedule_ack(tp, in_order && seg->len < 2u * tp->mss);
     if (fin)

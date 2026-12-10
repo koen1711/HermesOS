@@ -10,6 +10,12 @@
 static struct dlist routes4;
 static struct dlist routes6;
 static spinlock_t route_lock;
+static uint32_t route_gen;
+
+uint32_t route_generation()
+{
+    return __atomic_load_n(&route_gen, __ATOMIC_ACQUIRE);
+}
 
 void route_initialize()
 {
@@ -35,6 +41,7 @@ static struct route_entry* route_find4(const struct in_addr dst, const uint8_t p
 
 int route_add4(struct in_addr dst, const uint8_t prefix_len, const struct in_addr gw, struct netif* nif, const uint32_t flags)
 {
+    __atomic_add_fetch(&route_gen, 1, __ATOMIC_RELEASE);
     if (prefix_len > 32 || !nif)
         return -EINVAL;
     dst.s_addr &= route_mask4(prefix_len);
@@ -66,6 +73,7 @@ int route_add4(struct in_addr dst, const uint8_t prefix_len, const struct in_add
 
 int route_del4(struct in_addr dst, const uint8_t prefix_len)
 {
+    __atomic_add_fetch(&route_gen, 1, __ATOMIC_RELEASE);
     dst.s_addr &= route_mask4(prefix_len);
     uint64_t irq;
     spinlock_acquire_irqsave(&route_lock, &irq);
@@ -109,6 +117,7 @@ bool route_lookup4(const struct in_addr dst, struct route_nexthop* out)
 
 int route_set_default4(const struct in_addr gw, struct netif* nif)
 {
+    __atomic_add_fetch(&route_gen, 1, __ATOMIC_RELEASE);
     return route_add4((struct in_addr){ INADDR_ANY }, 0, gw, nif, ROUTE_STATIC);
 }
 
@@ -133,6 +142,7 @@ static struct route_entry* route_find6(const struct in6_addr* dst, const uint8_t
 int route_add6(const struct in6_addr* dst, const uint8_t prefix_len, const struct in6_addr* gw, struct netif* nif,
                const uint32_t flags)
 {
+    __atomic_add_fetch(&route_gen, 1, __ATOMIC_RELEASE);
     if (prefix_len > 128 || !nif || !dst)
         return -EINVAL;
     struct in6_addr key = *dst;
@@ -165,6 +175,7 @@ int route_add6(const struct in6_addr* dst, const uint8_t prefix_len, const struc
 
 int route_del6(const struct in6_addr* dst, const uint8_t prefix_len)
 {
+    __atomic_add_fetch(&route_gen, 1, __ATOMIC_RELEASE);
     struct in6_addr key = *dst;
     route_mask6(&key, prefix_len);
     uint64_t irq;
@@ -198,11 +209,13 @@ bool route_lookup6(const struct in6_addr* dst, struct route_nexthop* out)
 
 int route_set_default6(const struct in6_addr* gw, struct netif* nif)
 {
+    __atomic_add_fetch(&route_gen, 1, __ATOMIC_RELEASE);
     return route_add6(&in6addr_any, 0, gw, nif, ROUTE_STATIC);
 }
 
 void route_flush_netif(const struct netif* nif)
 {
+    __atomic_add_fetch(&route_gen, 1, __ATOMIC_RELEASE);
     struct dlist* tables[] = { &routes4, &routes6 };
     uint64_t irq;
     spinlock_acquire_irqsave(&route_lock, &irq);

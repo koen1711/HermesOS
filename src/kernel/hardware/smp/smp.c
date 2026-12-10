@@ -82,6 +82,16 @@ static void tlb_flush_local()
 
 static void tlb_poll(struct cpu* cpu)
 {
+#ifdef HERMES_LAZY_TLB
+    const uint64_t drop = __atomic_load_n(&cpu->drop_cr3, __ATOMIC_ACQUIRE);
+    if (drop) {
+        if (read_cr3() == drop)
+            switch_vm(mmu_kernel_page_map());
+        uint64_t expected = drop;
+        __atomic_compare_exchange_n(&cpu->lazy_cr3, &expected, 0, false, __ATOMIC_RELEASE, __ATOMIC_RELAXED);
+        __atomic_store_n(&cpu->drop_cr3, 0, __ATOMIC_RELEASE);
+    }
+#endif
     if (cpu->tlb_flush) {
         tlb_flush_local();
         __atomic_store_n(&cpu->tlb_flush, false, __ATOMIC_RELEASE);
@@ -203,6 +213,34 @@ void smp_tlb_shootdown()
     lapic_send_others(TLB_SHOOTDOWN_VECTOR);
     for (int i = 0; i < ncpus; i++) {
         while (__atomic_load_n(&cpus[i].tlb_flush, __ATOMIC_ACQUIRE)) {
+            smp_spin_poll();
+            asm volatile("pause");
+        }
+    }
+}
+
+void smp_drop_lazy_cr3(const uint64_t page_map)
+{
+    struct cpu* self = cpu_this();
+    const uint64_t flags = irq_save();
+    if (read_cr3() == page_map)
+        switch_vm(mmu_kernel_page_map());
+    if (self->lazy_cr3 == page_map)
+        __atomic_store_n(&self->lazy_cr3, 0, __ATOMIC_RELEASE);
+    irq_restore(flags);
+    for (int i = 0; i < ncpus; i++) {
+        struct cpu* cpu = &cpus[i];
+        if (cpu == self || !cpu->online || __atomic_load_n(&cpu->lazy_cr3, __ATOMIC_ACQUIRE) != page_map)
+            continue;
+        uint64_t expected = 0;
+        while (!__atomic_compare_exchange_n(&cpu->drop_cr3, &expected, page_map, false, __ATOMIC_ACQ_REL,
+                                            __ATOMIC_ACQUIRE)) {
+            expected = 0;
+            smp_spin_poll();
+            asm volatile("pause");
+        }
+        lapic_send_ipi(cpu->apic_id, TLB_SHOOTDOWN_VECTOR);
+        while (__atomic_load_n(&cpu->drop_cr3, __ATOMIC_ACQUIRE)) {
             smp_spin_poll();
             asm volatile("pause");
         }

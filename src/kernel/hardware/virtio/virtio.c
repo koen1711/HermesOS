@@ -183,6 +183,7 @@ bool virtqueue_setup(struct virtio_device* dev, struct virtqueue* vq, const uint
     vq->num_free = size;
     vq->last_used = 0;
     vq->kicked = 0;
+    vq->deferred = 0;
     vq->event = dev->features & VIRTIO_RING_F_EVENT_IDX;
 
     port_write_u32(dev->io + VIO_QUEUE_PFN, (uint32_t)(virt_to_phys(ring) >> 12));
@@ -195,6 +196,45 @@ static void virtqueue_publish(struct virtqueue* vq, const uint16_t head)
     vq->avail->ring[idx % vq->size] = head;
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
     vq->avail->idx = (uint16_t)(idx + 1);
+}
+
+static int virtqueue_link(struct virtqueue* vq, const struct virtio_buf* bufs, const uint16_t count)
+{
+    if (count == 0 || vq->num_free < count)
+        return -1;
+    const uint16_t head = vq->free_head;
+    uint16_t cur = head;
+    for (uint16_t i = 0; i < count; i++) {
+        struct vring_desc* d = &vq->desc[cur];
+        d->addr = bufs[i].addr;
+        d->len = bufs[i].len;
+        d->flags = (bufs[i].write ? VRING_DESC_F_WRITE : 0) | (i + 1 < count ? VRING_DESC_F_NEXT : 0);
+        if (i + 1 < count)
+            cur = d->next;
+    }
+    vq->free_head = vq->desc[cur].next;
+    vq->num_free -= count;
+    return head;
+}
+
+int virtqueue_add_deferred(struct virtqueue* vq, const struct virtio_buf* bufs, const uint16_t count)
+{
+    const int head = virtqueue_link(vq, bufs, count);
+    if (head < 0)
+        return head;
+    const uint16_t idx = (uint16_t)(vq->avail->idx + vq->deferred);
+    vq->avail->ring[idx % vq->size] = (uint16_t)head;
+    vq->deferred++;
+    return head;
+}
+
+void virtqueue_publish_deferred(struct virtqueue* vq)
+{
+    if (!vq->deferred)
+        return;
+    __atomic_thread_fence(__ATOMIC_RELEASE);
+    vq->avail->idx = (uint16_t)(vq->avail->idx + vq->deferred);
+    vq->deferred = 0;
 }
 
 int virtqueue_add(struct virtqueue* vq, const struct virtio_buf* bufs, const uint16_t count)

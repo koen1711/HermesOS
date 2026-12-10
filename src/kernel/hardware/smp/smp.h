@@ -21,6 +21,10 @@ struct cpu {
     volatile bool halted;
     volatile bool fd_lookup;
     volatile uint32_t pv_eoi;
+    uint64_t fpu_owner;
+    uint64_t fs_base;
+    uint64_t lazy_cr3;
+    uint64_t drop_cr3;
 } __attribute__((aligned(64)));
 
 struct cpu* cpu_this();
@@ -42,5 +46,6 @@ void smp_spin_poll();
 void smp_kick(int index);
 void smp_tlb_shootdown();
 void smp_tlb_interrupt();
+void smp_drop_lazy_cr3(uint64_t page_map);
 
 #endif //SMP_SMP_H

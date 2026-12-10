@@ -123,4 +123,22 @@ static inline bool virtio_net_indirect_enabled()
 #endif
 }
 
+static inline bool tcp_autotune_enabled()
+{
+#ifdef HERMES_TCP_AUTOTUNE
+    return true;
+#else
+    return false;
+#endif
+}
+
+static inline bool net_rx_poll_enabled()
+{
+#ifdef HERMES_NET_RX_POLL
+    return true;
+#else
+    return false;
+#endif
+}
+
 #endif //NET_CORE_NET_CONFIG_H

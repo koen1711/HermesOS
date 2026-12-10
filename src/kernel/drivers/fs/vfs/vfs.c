@@ -4,6 +4,7 @@
 #include <drivers/fs/notify/inotify.h>
 #include <drivers/fs/vfs/poll_head.h>
 #include <drivers/syscalls/fd.h>
+#include <drivers/net/socket/socket_file.h>
 #include <hardware/smp/smp.h>
 #include <utils/sync/spinlock.h>
 #include <os/errno.h>
@@ -653,7 +654,11 @@ int vfs_resolve_root(const char* root, const char* base, const char* path, char*
 
 void vfs_file_release(struct file_s* f)
 {
+#ifdef HERMES_NET_UNLOCKED_CTL
+    const bool locked = !(f->mount == nullptr && f->node->fops == &socket_fops) && kernel_lock_enter();
+#else
     const bool locked = kernel_lock_enter();
+#endif
     const size_t id = f->id;
     epoll_file_release(f);
     if (f->node->fops != nullptr && f->node->fops->close != nullptr)

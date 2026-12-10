@@ -7,6 +7,7 @@
 #include <drivers/net/socket/protosw.h>
 #include <drivers/net/socket/socket.h>
 #include <drivers/net/core/netbuf.h>
+#include <drivers/net/core/net_config.h>
 #include <os/errno.h>
 
 #define TCP_PROTOSW(dom) {                      \
@@ -51,6 +52,12 @@ int tcp_attach(struct socket* so, const int proto)
 #ifdef TCP_RCVBUF_DEFAULT
     so->rcv.hiwat = TCP_RCVBUF_DEFAULT;
 #endif
+    if (tcp_autotune_enabled()) {
+        if (so->rcv.hiwat < TCP_RMEM_INIT)
+            so->rcv.hiwat = TCP_RMEM_INIT;
+        __atomic_or_fetch(&so->snd.flags, SB_AUTOSIZE, __ATOMIC_RELAXED);
+        __atomic_or_fetch(&so->rcv.flags, SB_AUTOSIZE, __ATOMIC_RELAXED);
+    }
     return tcp_attach_pcb(so);
 }
 
@@ -151,8 +158,10 @@ int tcp_rcvd(struct socket* so, const int flags)
 {
     (void)flags;
     struct tcpcb* tp = tcp_tcpcb(so);
-    if (tp)
+    if (tp) {
+        tcp_rcv_space_adjust(tp);
         tcp_output(tp);
+    }
     return 0;
 }
 

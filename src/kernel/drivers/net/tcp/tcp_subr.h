@@ -34,6 +34,9 @@ uint16_t tcp_local_mss(const struct tcpcb* tp);
 bool tcp_route_tso(const struct tcpcb* tp);
 void tcp_state_change(struct tcpcb* tp, enum tcp_state new_state);
 void tcp_established(struct tcpcb* tp);
+void tcp_rcv_rtt_measure(struct tcpcb* tp);
+void tcp_rcv_space_adjust(struct tcpcb* tp);
+void tcp_sndbuf_expand(struct tcpcb* tp);
 void tcp_enter_timewait(struct tcpcb* tp);
 struct tcpcb* tcp_usrclosed(struct tcpcb* tp);
 

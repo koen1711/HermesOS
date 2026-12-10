@@ -86,6 +86,7 @@ struct virtqueue {
     uint16_t free_head;
     uint16_t num_free;
     uint16_t last_used;
+    uint16_t deferred;
     uint16_t kicked;
     bool event;
 };
@@ -144,6 +145,8 @@ static uint32_t virtio_config_u32(const struct virtio_device* dev, const uint16_
 
 bool virtqueue_setup(struct virtio_device* dev, struct virtqueue* vq, uint16_t index);
 int virtqueue_add(struct virtqueue* vq, const struct virtio_buf* bufs, uint16_t count);
+int virtqueue_add_deferred(struct virtqueue* vq, const struct virtio_buf* bufs, uint16_t count);
+void virtqueue_publish_deferred(struct virtqueue* vq);
 int virtqueue_add_indirect(struct virtqueue* vq, struct vring_desc* table, const struct virtio_buf* bufs,
                            uint16_t count);
 void virtqueue_kick(struct virtqueue* vq);

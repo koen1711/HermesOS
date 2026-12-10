@@ -91,6 +91,7 @@ typedef struct {
     bool has_run;
     uint64_t ready_since;
     int tty;
+    uint64_t fpu_id;
     uint8_t fpu_state[512] __attribute__((aligned(16)));
 } process_t;
 

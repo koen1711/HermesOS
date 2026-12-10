@@ -42,6 +42,7 @@ struct route_entry {
 };
 
 void route_initialize();
+uint32_t route_generation();
 
 int route_add4(struct in_addr dst, uint8_t prefix_len, struct in_addr gw, struct netif* nif, uint32_t flags);
 int route_del4(struct in_addr dst, uint8_t prefix_len);

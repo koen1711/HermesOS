@@ -32,6 +32,10 @@ void sockbuf_init(struct sockbuf* sb, const size_t hiwat)
     sb->hiwat = hiwat;
     sb->lowat = 1;
     sb->flags = 0;
+#ifdef HERMES_TCP_TX_ZEROCOPY
+    sb->cur = nullptr;
+    sb->cur_off = 0;
+#endif
     spinlock_init(&sb->lock, "sockbuf");
 }
 
@@ -42,6 +46,9 @@ void sockbuf_release(struct sockbuf* sb)
     struct netbuf* rec = sb->head;
     sb->head = sb->tail = sb->last = nullptr;
     sb->cc = 0;
+#ifdef HERMES_TCP_TX_ZEROCOPY
+    sb->cur = nullptr;
+#endif
     spinlock_release_irqrestore(&sb->lock, flags);
 
     while (rec) {
@@ -120,6 +127,14 @@ void sockbuf_drop(struct sockbuf* sb, size_t len)
     struct netbuf* freed = nullptr;
     uint64_t flags;
     spinlock_acquire_irqsave(&sb->lock, &flags);
+#ifdef HERMES_TCP_TX_ZEROCOPY
+    if (sb->cur) {
+        if (sb->cur_off >= len)
+            sb->cur_off -= len;
+        else
+            sb->cur = nullptr;
+    }
+#endif
     while (len && sb->head) {
         struct netbuf* b = sb->head;
         if (!sockbuf_is_addr(b) && b->len > len) {
@@ -164,6 +179,9 @@ void sockbuf_drop_record(struct sockbuf* sb)
     uint64_t flags;
     spinlock_acquire_irqsave(&sb->lock, &flags);
     struct netbuf* rec = sb->head;
+#ifdef HERMES_TCP_TX_ZEROCOPY
+    sb->cur = nullptr;
+#endif
     if (rec) {
         sb->head = rec->next_pkt;
         if (!sb->head)
@@ -207,6 +225,84 @@ size_t sockbuf_copy(const struct sockbuf* sb, size_t offset, size_t len, void* o
     }
     return dst - (uint8_t*)out;
 }
+
+#ifdef HERMES_TCP_TX_ZEROCOPY
+#define SOCKBUF_REF_MIN 512
+
+static bool sockbuf_copy_into(struct netbuf** fill, struct netbuf** last, uint32_t* frags, const uint8_t* src, size_t n)
+{
+    while (n) {
+        if (!*fill || (*fill)->len == (*fill)->buf_size) {
+            struct netbuf* c = netbuf_alloc_cluster(false);
+            if (!c)
+                return false;
+            (*last)->next = c;
+            *last = *fill = c;
+            (*frags)++;
+        }
+        const size_t room = (*fill)->buf_size - (*fill)->len;
+        const size_t k = n < room ? n : room;
+        memcpy((*fill)->data + (*fill)->len, src, k);
+        (*fill)->len += k;
+        src += k;
+        n -= k;
+    }
+    return true;
+}
+
+struct netbuf* sockbuf_ref_range(struct sockbuf* sb, size_t offset, size_t len, const uint32_t max_frags)
+{
+    if (!sb->head || sb->head->next_pkt || offset + len > sb->cc)
+        return nullptr;
+    struct netbuf* b = sb->head;
+    size_t pos = 0;
+    if (sb->cur && sb->cur_off <= offset) {
+        b = sb->cur;
+        pos = sb->cur_off;
+    }
+    while (b && pos + b->len <= offset) {
+        pos += b->len;
+        b = b->next;
+    }
+    if (b) {
+        sb->cur = b;
+        sb->cur_off = pos;
+    }
+
+    struct netbuf anchor = {};
+    struct netbuf* last = &anchor;
+    struct netbuf* fill = nullptr;
+    uint32_t frags = 0;
+    size_t skip = offset - pos;
+    while (len && b) {
+        const size_t n = b->len - skip < len ? b->len - skip : len;
+        uint8_t* src = b->data + skip;
+        const uint32_t copy_frags = (uint32_t)((len + NETBUF_CLUSTER_SIZE - 1) / NETBUF_CLUSTER_SIZE) + 1;
+        if (n >= SOCKBUF_REF_MIN && frags + copy_frags < max_frags) {
+            struct netbuf* r = netbuf_ref(b, src, n);
+            if (!r)
+                goto fail;
+            last->next = r;
+            last = r;
+            fill = nullptr;
+            frags++;
+        } else {
+            if (!sockbuf_copy_into(&fill, &last, &frags, src, n))
+                goto fail;
+        }
+        len -= n;
+        skip = 0;
+        b = b->next;
+    }
+    if (len)
+        goto fail;
+    return anchor.next;
+
+fail:
+    netbuf_free_chain(anchor.next);
+    return nullptr;
+}
+#endif
 
 static int sockbuf_wait_id(const struct sockbuf* sb)
 {

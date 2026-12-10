@@ -44,6 +44,15 @@ void eth_ifdetach(struct netif* nif)
     arp_ifdetach(nif);
 }
 
+static bool udp_flow_queue()
+{
+#ifdef HERMES_UDP_MPSAFE
+    return true;
+#else
+    return false;
+#endif
+}
+
 static uint32_t eth_tcp4_flow_hash(const struct netbuf* nb)
 {
     const uint8_t* ip = nb->data;
@@ -83,7 +92,7 @@ void eth_input(struct netif* nif, struct netbuf* nb)
 
     switch (type) {
     case ETHERTYPE_IPV4:
-        if (nb->len > 9 && nb->data[9] == IPPROTO_TCP)
+        if (nb->len > 9 && (nb->data[9] == IPPROTO_TCP || (udp_flow_queue() && nb->data[9] == IPPROTO_UDP)))
             netisr_queue_flow(NETISR_TCP4, nb, eth_tcp4_flow_hash(nb));
         else
             netisr_queue(NETISR_IP, nb);

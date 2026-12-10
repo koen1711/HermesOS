@@ -42,6 +42,11 @@ struct inpcb {
     struct socket* socket;
     void* ppcb;
     struct inpcb_table* table;
+#ifdef HERMES_UDP_MPSAFE
+    struct in6_addr src_cache_dst;
+    struct in6_addr src_cache_addr;
+    uint64_t src_cache_gen;
+#endif
 };
 
 struct inpcb_table {

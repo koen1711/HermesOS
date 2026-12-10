@@ -26,6 +26,9 @@ uint32_t tcp_rexmt_ms(const struct tcpcb* tp);
 
 void tcp_timer_activate(struct tcpcb* tp, enum tcp_timer_type which, uint64_t delta_ms);
 void tcp_timer_stop(struct tcpcb* tp, enum tcp_timer_type which);
+#ifdef HERMES_TCP_FASTPATH
+void tcp_timer_extend_rexmt(struct tcpcb* tp, uint64_t delta_ms);
+#endif
 void tcp_timer_stop_all(struct tcpcb* tp);
 
 uint32_t tcp_timer_discard(struct tcpcb* tp);

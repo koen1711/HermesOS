@@ -88,6 +88,25 @@ static void newreno_conn_init(struct tcpcb* tp)
     tp->snd_cwnd = newreno_initial_window(tp);
 }
 
+#ifdef HERMES_TCP_ABC
+static void newreno_ack_received(struct tcpcb* tp, uint32_t acked_bytes)
+{
+    uint64_t cwnd = tp->snd_cwnd;
+    if (cwnd < tp->snd_ssthresh) {
+        const uint64_t room = tp->snd_ssthresh - cwnd;
+        const uint32_t take = acked_bytes < room ? acked_bytes : (uint32_t)room;
+        cwnd += take;
+        acked_bytes -= take;
+    }
+    if (acked_bytes && cwnd) {
+        const uint64_t acc = (uint64_t)tp->cc_bytes_acked + acked_bytes;
+        const uint64_t steps = acc / cwnd;
+        tp->cc_bytes_acked = (uint32_t)(acc - steps * cwnd);
+        cwnd += steps * tp->mss;
+    }
+    tp->snd_cwnd = cwnd > TCP_CWND_MAX ? TCP_CWND_MAX : (uint32_t)cwnd;
+}
+#else
 static void newreno_ack_received(struct tcpcb* tp, const uint32_t acked_bytes)
 {
     uint32_t incr;
@@ -100,9 +119,11 @@ static void newreno_ack_received(struct tcpcb* tp, const uint32_t acked_bytes)
     if (tp->snd_cwnd + incr <= TCP_CWND_MAX)
         tp->snd_cwnd += incr;
 }
+#endif
 
 static void newreno_cong_signal(struct tcpcb* tp, const enum tcp_cc_signal signal)
 {
+    tp->cc_bytes_acked = 0;
     switch (signal) {
     case CC_DUPACK:
     case CC_ECN:

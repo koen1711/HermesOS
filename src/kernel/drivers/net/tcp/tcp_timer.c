@@ -30,8 +30,24 @@ uint32_t tcp_rexmt_ms(const struct tcpcb* tp)
 
 void tcp_timer_activate(struct tcpcb* tp, const enum tcp_timer_type which, const uint64_t delta_ms)
 {
+#ifdef HERMES_TCP_FASTPATH
+    if (which == TCPT_REXMT)
+        tp->rexmt_armed = tp->rexmt_deadline = ticks_get() + ticks_from_ms(delta_ms);
+#endif
     callout_reset(&tp->timers[which], ticks_from_ms(delta_ms), tcp_timer_funcs[which], tp);
 }
+
+#ifdef HERMES_TCP_FASTPATH
+void tcp_timer_extend_rexmt(struct tcpcb* tp, const uint64_t delta_ms)
+{
+    const uint64_t when = ticks_get() + ticks_from_ms(delta_ms);
+    if (callout_pending(&tp->timers[TCPT_REXMT]) && when >= tp->rexmt_armed) {
+        tp->rexmt_deadline = when;
+        return;
+    }
+    tcp_timer_activate(tp, TCPT_REXMT, delta_ms);
+}
+#endif
 
 void tcp_timer_stop(struct tcpcb* tp, const enum tcp_timer_type which)
 {
@@ -122,6 +138,18 @@ void tcp_timer_rexmt(void* arg)
     struct socket* so;
     if (!tcp_timer_begin(arg, TCPT_REXMT, &so))
         return;
+#ifdef HERMES_TCP_FASTPATH
+    struct tcpcb* tp = arg;
+    const uint64_t now = ticks_get();
+    if (tp->rexmt_deadline > now) {
+        if (tp->snd_una != tp->snd_max) {
+            tp->rexmt_armed = tp->rexmt_deadline;
+            callout_reset(&tp->timers[TCPT_REXMT], tp->rexmt_deadline - now, tcp_timer_rexmt, tp);
+        }
+        tcp_timer_end(so);
+        return;
+    }
+#endif
     tcp_rexmt_timeout(arg);
     tcp_timer_end(so);
 }

@@ -331,9 +331,17 @@ static void tcp_copy_payload(const struct socket* so, const uint32_t off, const 
         memset(out + copied, 0, len - copied);
 }
 
-static bool tcp_build_gso_payload(const struct socket* so, const struct tcp_txplan* tx, const uint32_t maxseg,
+static bool tcp_build_gso_payload(struct socket* so, const struct tcp_txplan* tx, const uint32_t maxseg,
                                   struct netbuf* nb)
 {
+#ifdef HERMES_TCP_TX_ZEROCOPY
+    struct netbuf* payload = sockbuf_ref_range(&so->snd, tx->off, tx->len, TCP_GSO_MAX_SEGS);
+    if (payload) {
+        nb->next = payload;
+        nb->gso_size = (uint16_t)maxseg;
+        return true;
+    }
+#endif
     struct netbuf* last = nb;
     for (uint32_t done = 0; done < tx->len; done += maxseg) {
         const uint32_t n = tx->len - done < maxseg ? tx->len - done : maxseg;
@@ -354,7 +362,12 @@ static struct netbuf* tcp_build_segment(const struct tcpcb* tp, const struct tcp
                                         const uint32_t maxseg)
 {
     const bool gso = tx->len > maxseg;
+#ifdef HERMES_TCP_FASTPATH
+    const bool small = !gso && NETBUF_HEADROOM + TCP_HEADER_LEN + optlen + tx->len <= NETBUF_SIZE;
+    struct netbuf* nb = gso || small ? netbuf_alloc(true) : netbuf_alloc_cluster(true);
+#else
     struct netbuf* nb = gso ? netbuf_alloc(true) : netbuf_alloc_cluster(true);
+#endif
     if (!nb)
         return nullptr;
 

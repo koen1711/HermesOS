@@ -256,6 +256,11 @@ static struct in_addr ipv4_select_source_on(const struct netif* nif, const struc
     return src;
 }
 
+uint32_t ipv4_addr_generation()
+{
+    return __atomic_load_n(&addr_snap.seq, __ATOMIC_ACQUIRE);
+}
+
 struct in_addr ipv4_select_source(struct netif* nif, const struct in_addr dst)
 {
     if (nif)
