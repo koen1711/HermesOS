@@ -594,7 +594,6 @@ static void tcp_new_ack(struct tcpcb* tp, const struct tcp_seg* seg)
     if (!(tp->t_flags & TF_FASTRECOVERY)) {
         tp->dupacks = 0;
         tp->cc->ack_received(tp, acked);
-        tcp_sndbuf_expand(tp);
     } else if (SEQ_LT(ack, tp->snd_recover)) {
         tcp_partial_ack(tp, ack);
     } else {
@@ -602,6 +601,8 @@ static void tcp_new_ack(struct tcpcb* tp, const struct tcp_seg* seg)
     }
 
     tcp_drop_acked_data(tp, ack, acked);
+    if (!(tp->t_flags & TF_FASTRECOVERY))
+        tcp_sndbuf_expand(tp);
     tp->snd_una = ack;
     if (SEQ_LT(tp->snd_nxt, ack))
         tp->snd_nxt = ack;
