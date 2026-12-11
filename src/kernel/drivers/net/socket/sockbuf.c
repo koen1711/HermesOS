@@ -32,7 +32,7 @@ void sockbuf_init(struct sockbuf* sb, const size_t hiwat)
     sb->hiwat = hiwat;
     sb->lowat = 1;
     sb->flags = 0;
-#ifdef HERMES_TCP_TX_ZEROCOPY
+#ifdef HERMES_SOCKBUF_CURSOR
     sb->cur = nullptr;
     sb->cur_off = 0;
 #endif
@@ -46,7 +46,7 @@ void sockbuf_release(struct sockbuf* sb)
     struct netbuf* rec = sb->head;
     sb->head = sb->tail = sb->last = nullptr;
     sb->cc = 0;
-#ifdef HERMES_TCP_TX_ZEROCOPY
+#ifdef HERMES_SOCKBUF_CURSOR
     sb->cur = nullptr;
 #endif
     spinlock_release_irqrestore(&sb->lock, flags);
@@ -127,7 +127,7 @@ void sockbuf_drop(struct sockbuf* sb, size_t len)
     struct netbuf* freed = nullptr;
     uint64_t flags;
     spinlock_acquire_irqsave(&sb->lock, &flags);
-#ifdef HERMES_TCP_TX_ZEROCOPY
+#ifdef HERMES_SOCKBUF_CURSOR
     if (sb->cur) {
         if (sb->cur_off >= len)
             sb->cur_off -= len;
@@ -179,7 +179,7 @@ void sockbuf_drop_record(struct sockbuf* sb)
     uint64_t flags;
     spinlock_acquire_irqsave(&sb->lock, &flags);
     struct netbuf* rec = sb->head;
-#ifdef HERMES_TCP_TX_ZEROCOPY
+#ifdef HERMES_SOCKBUF_CURSOR
     sb->cur = nullptr;
 #endif
     if (rec) {
@@ -208,6 +208,34 @@ bool sockbuf_writable(const struct sockbuf* sb)
 size_t sockbuf_copy(const struct sockbuf* sb, size_t offset, size_t len, void* out)
 {
     uint8_t* dst = out;
+#ifdef HERMES_SOCKBUF_CURSOR
+    if (sb->head && !sb->head->next_pkt && !sockbuf_is_addr(sb->head) && offset) {
+        struct sockbuf* msb = (struct sockbuf*)sb;
+        struct netbuf* b = sb->head;
+        size_t pos = 0;
+        if (sb->cur && sb->cur_off <= offset) {
+            b = sb->cur;
+            pos = sb->cur_off;
+        }
+        while (b && pos + b->len <= offset) {
+            pos += b->len;
+            b = b->next;
+        }
+        if (b) {
+            msb->cur = b;
+            msb->cur_off = pos;
+        }
+        offset -= pos;
+        for (; b && len; b = b->next) {
+            const size_t n = b->len - offset < len ? b->len - offset : len;
+            memcpy(dst, b->data + offset, n);
+            dst += n;
+            len -= n;
+            offset = 0;
+        }
+        return dst - (uint8_t*)out;
+    }
+#endif
     for (const struct netbuf* rec = sb->head; rec && len; rec = rec->next_pkt) {
         for (const struct netbuf* b = rec; b && len; b = b->next) {
             if (sockbuf_is_addr(b))

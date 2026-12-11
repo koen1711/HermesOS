@@ -21,6 +21,10 @@ enum sockbuf_flags
 
 struct netbuf;
 
+#if defined(HERMES_TCP_TX_ZEROCOPY) || defined(HERMES_TCP_AUTOTUNE)
+#define HERMES_SOCKBUF_CURSOR
+#endif
+
 struct sockbuf {
     struct netbuf* head;
     struct netbuf* tail;
@@ -30,7 +34,7 @@ struct sockbuf {
     size_t lowat;
     uint32_t flags;
     spinlock_t lock;
-#ifdef HERMES_TCP_TX_ZEROCOPY
+#ifdef HERMES_SOCKBUF_CURSOR
     struct netbuf* cur;
     size_t cur_off;
 #endif
