@@ -14,7 +14,10 @@
     X(syscalls)           \
     X(page_faults)        \
     X(huge_pages_mapped)  \
-    X(huge_pages_split)
+    X(huge_pages_split)   \
+    X(halts)              \
+    X(irqs)               \
+    X(virtio_kicks)
 
 #define KSTAT_ENUM(name) KSTAT_##name,
 enum kstat_counter { KSTAT_COUNTERS(KSTAT_ENUM) KSTAT_COUNTER_COUNT };

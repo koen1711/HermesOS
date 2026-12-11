@@ -241,6 +241,7 @@ void process_idle_loop() {
             asm volatile("sti" : : : "memory");
             continue;
         }
+        kstat_add(KSTAT_halts, 1);
         asm volatile("sti; hlt" : : : "memory");
         __atomic_store_n(&cpu->halted, false, __ATOMIC_RELAXED);
     }

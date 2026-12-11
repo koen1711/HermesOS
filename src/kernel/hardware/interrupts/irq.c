@@ -1,4 +1,5 @@
 #include <hardware/interrupts/irq.h>
+#include <drivers/stats/kstat.h>
 #include <hardware/interrupts/interrupts.h>
 #include <hardware/smp/lapic.h>
 #include <hardware/smp/smp.h>
@@ -256,6 +257,7 @@ void irq_dispatch(const uint8_t irq)
         return;
 
     struct cpu* cpu = cpu_this();
+    kstat_add(KSTAT_irqs, 1);
     cpu->irq_depth++;
     __atomic_add_fetch(&running[irq], 1, __ATOMIC_SEQ_CST);
     for (int i = 0; i < IRQ_MAX_HANDLERS; i++) {
