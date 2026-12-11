@@ -49,7 +49,24 @@ enum tcpcb_flags
 };
 
 #define TCP_SACK_SCOREBOARD 8
+#ifdef HERMES_TCP_BUF_LARGE
+#define TCP_SNDBUF_DEFAULT (1024 * 1024)
+#define TCP_RCVBUF_DEFAULT (1024 * 1024)
+#else
 #define TCP_SNDBUF_DEFAULT (256 * 1024)
+#endif
+#ifndef TCP_RMEM_INIT_KIB
+#define TCP_RMEM_INIT_KIB 128
+#endif
+#ifndef TCP_RMEM_MAX_KIB
+#define TCP_RMEM_MAX_KIB 6144
+#endif
+#ifndef TCP_WMEM_MAX_KIB
+#define TCP_WMEM_MAX_KIB 4096
+#endif
+#define TCP_RMEM_INIT ((size_t)TCP_RMEM_INIT_KIB * 1024)
+#define TCP_RMEM_MAX ((size_t)TCP_RMEM_MAX_KIB * 1024)
+#define TCP_WMEM_MAX ((size_t)TCP_WMEM_MAX_KIB * 1024)
 #define TCP_MAX_PAYLOAD (NETBUF_CLUSTER_SIZE - NETBUF_HEADROOM - TCP_MAX_HEADER_LEN)
 
 #define TCPS_HAVERCVDSYN(s)   ((s) >= TCPS_SYN_RECEIVED)
@@ -79,6 +96,10 @@ struct tcpcb {
     struct socket* t_so;
     uint32_t t_draining;
     uint8_t rexmt_shift;
+#ifdef HERMES_TCP_FASTPATH
+    uint64_t rexmt_armed;
+    uint64_t rexmt_deadline;
+#endif
 
     tcp_seq snd_una;
     tcp_seq snd_nxt;
@@ -99,6 +120,7 @@ struct tcpcb {
 
     uint32_t snd_cwnd;
     uint32_t snd_ssthresh;
+    uint32_t cc_bytes_acked;
     tcp_seq snd_recover;
     uint32_t tx_blocked_gen;
     uint64_t tx_blocked_ms;
@@ -113,6 +135,12 @@ struct tcpcb {
     tcp_seq rtt_seq;
 
     uint32_t ts_recent;
+    uint32_t rcv_rtt_us;
+    tcp_seq rcv_rtt_seq;
+    uint64_t rcv_rtt_t0;
+    uint32_t rcvq_space;
+    tcp_seq rcvq_seq;
+    uint64_t rcvq_t0;
     uint64_t ts_recent_age;
 
     uint16_t mss;

@@ -73,6 +73,11 @@ static scheduler_t scheduler;
 static spinlock_t sched_lock = { .name = "sched" };
 static scheduler_t per_cpu[MAX_CPUS];
 static uint8_t fpu_default[512] __attribute__((aligned(16)));
+static uint64_t fpu_next_id;
+
+static uint64_t fpu_new_id() {
+    return __atomic_add_fetch(&fpu_next_id, 1, __ATOMIC_RELAXED);
+}
 
 static process_t *find_free_process_slot();
 static process_t *create_process();
@@ -220,6 +225,7 @@ void process_idle_loop() {
         if (netisr_owns_cpu(cpu->index)) {
             netisr_poll_forever();
         }
+        netisr_halt_poll();
         asm volatile("cli" : : : "memory");
         __atomic_store_n(&cpu->halted, true, __ATOMIC_SEQ_CST);
         if (process_ready_pending()) {
@@ -491,6 +497,7 @@ void process_set_fs_base(process_t *proc, const uint64_t base) {
     proc->fs_base = base;
     if (proc == scheduler_get()->current) {
         wrmsr(MSR_FS_BASE, base);
+        cpu_this()->fs_base = base;
     }
 }
 
@@ -696,7 +703,12 @@ long process_clone(const uint64_t flags, const uint64_t stack, int *parent_tid, 
     if (stack) {
         proc->frame->rsp = stack;
     }
+#ifdef HERMES_LAZY_FPU
+    if (current->vm)
+        asm volatile("fxsave64 %0" : "=m"(proc->fpu_state));
+#else
     asm volatile("fxsave64 %0" : "=m"(proc->fpu_state));
+#endif
     proc->fs_base = flags & CLONE_SETTLS ? tls : current->fs_base;
 
     memcpy(proc->sig_actions, current->sig_actions, sizeof(proc->sig_actions));
@@ -928,7 +940,9 @@ int process_exec(process_t *proc, const char *path, char *const argv[], char *co
     proc->clear_child_tid = 0;
     process_set_fs_base(proc, 0);
     memcpy(proc->fpu_state, fpu_default, sizeof(fpu_default));
+    proc->fpu_id = fpu_new_id();
     if (proc == scheduler_get()->current) {
+        cpu_this()->fpu_owner = proc->fpu_id;
         asm volatile("fxrstor64 %0" : : "m"(proc->fpu_state));
     }
 
@@ -1029,12 +1043,42 @@ void process_entry_unlock() {
 static void switch_process(process_t *prev, process_t *next) {
     kstat_inc(KSTAT_context_switches);
     set_tss(next);
+#ifdef HERMES_LAZY_FPU
+    struct cpu *cpu = cpu_this();
+    if (prev->vm) {
+        asm volatile("fxsave64 %0" : "=m"(prev->fpu_state));
+        cpu->fpu_owner = prev->fpu_id;
+    }
+    if (next->vm) {
+        if (cpu->fpu_owner != next->fpu_id) {
+            asm volatile("fxrstor64 %0" : : "m"(next->fpu_state));
+            cpu->fpu_owner = next->fpu_id;
+        }
+        if (cpu->fs_base != next->fs_base) {
+            wrmsr(MSR_FS_BASE, next->fs_base);
+            cpu->fs_base = next->fs_base;
+        }
+    }
+#else
     asm volatile("fxsave64 %0" : "=m"(prev->fpu_state));
     asm volatile("fxrstor64 %0" : : "m"(next->fpu_state));
     wrmsr(MSR_FS_BASE, next->fs_base);
+#endif
 
+#ifdef HERMES_LAZY_TLB
+    struct cpu *mm_cpu = cpu_this();
+    if (next->vm) {
+        if (read_cr3() != next->page_map)
+            switch_vm(next->page_map);
+        if (mm_cpu->lazy_cr3)
+            __atomic_store_n(&mm_cpu->lazy_cr3, 0, __ATOMIC_RELEASE);
+    } else if (prev->vm) {
+        __atomic_store_n(&mm_cpu->lazy_cr3, read_cr3(), __ATOMIC_RELEASE);
+    }
+#else
     if (read_cr3() != next->page_map)
         switch_vm(next->page_map);
+#endif
     context_switch(&prev->context, next->context);
 }
 
@@ -1158,6 +1202,7 @@ static process_t *create_process() {
     proc->wait_id = 0;
     callout_init(&proc->itimer);
     memcpy(proc->fpu_state, fpu_default, sizeof(fpu_default));
+    proc->fpu_id = fpu_new_id();
 
     memset((void*)proc->stack, 0, KERNEL_STACK_SIZE);
     const uint64_t stack_top = proc->stack + KERNEL_STACK_SIZE;

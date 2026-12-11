@@ -569,6 +569,7 @@ static int sock_setopt_locked(struct socket* so, const int level, const int optn
             return -EINVAL;
         struct sockbuf* sb = optname == SOOPT_SNDBUF ? &so->snd : &so->rcv;
         sb->hiwat = (size_t)v;
+        __atomic_and_fetch(&sb->flags, ~SB_AUTOSIZE, __ATOMIC_RELAXED);
         return 0;
     }
     default:
@@ -735,6 +736,8 @@ struct socket* sock_new_conn(struct socket* head)
     so->linger = head->linger;
     so->snd.hiwat = head->snd.hiwat;
     so->rcv.hiwat = head->rcv.hiwat;
+    __atomic_or_fetch(&so->snd.flags, head->snd.flags & SB_AUTOSIZE, __ATOMIC_RELAXED);
+    __atomic_or_fetch(&so->rcv.flags, head->rcv.flags & SB_AUTOSIZE, __ATOMIC_RELAXED);
 
     so->listen_head = head;
     so->embryonic = true;

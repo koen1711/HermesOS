@@ -8,6 +8,7 @@
 
 #define NETBUF_SIZE         256
 #define NETBUF_CLUSTER_SIZE 2048
+#define NETBUF_BIG_SIZE     4096
 #define NETBUF_HEADROOM     64
 
 enum netbuf_flags
@@ -15,7 +16,8 @@ enum netbuf_flags
     NETBUF_PKTHDR = 0x0001,
     NETBUF_EXT = 0x0002,
     NETBUF_BCAST = 0x0004,
-    NETBUF_MCAST = 0x0008
+    NETBUF_MCAST = 0x0008,
+    NETBUF_REF = 0x0010
 };
 
 enum netbuf_csum_flags
@@ -46,15 +48,23 @@ struct netbuf {
     uint16_t csum_off;
     // non-zero: a TCP super-packet the NIC or ipv4_output cuts into gso_size payload pieces
     uint16_t gso_size;
+#ifdef HERMES_TCP_TX_ZEROCOPY
+    struct netbuf* ref_owner;
+    int32_t ref_extra;
+#endif
 };
 
 void netbuf_initialize();
 
 struct netbuf* netbuf_alloc(bool pkthdr);
 struct netbuf* netbuf_alloc_cluster(bool pkthdr);
+struct netbuf* netbuf_alloc_big(bool pkthdr);
 
 struct netbuf* netbuf_alloc_packet(size_t len);
 void netbuf_free(struct netbuf* nb);
+#ifdef HERMES_TCP_TX_ZEROCOPY
+struct netbuf* netbuf_ref(struct netbuf* owner, uint8_t* data, size_t len);
+#endif
 void netbuf_free_chain(struct netbuf* nb);
 
 struct netbuf* netbuf_prepend(struct netbuf* nb, size_t len);

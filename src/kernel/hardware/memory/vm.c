@@ -345,6 +345,9 @@ void vm_release(struct vm_space* vm)
         free(a);
     }
     run_flush(vm->pending);
+#ifdef HERMES_LAZY_TLB
+    smp_drop_lazy_cr3(vm->page_map);
+#endif
     free_vm(vm->page_map);
     free(vm);
 }

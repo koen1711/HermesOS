@@ -7,7 +7,9 @@
 #include <drivers/net/ipv4/ipv4.h>
 #include <drivers/net/ipv6/ipv6.h>
 
+#ifndef INPCB_HASH_SIZE
 #define INPCB_HASH_SIZE      128
+#endif
 #define INPCB_PORT_FIRST     49152
 #define INPCB_PORT_LAST      65535
 
@@ -40,6 +42,11 @@ struct inpcb {
     struct socket* socket;
     void* ppcb;
     struct inpcb_table* table;
+#ifdef HERMES_UDP_MPSAFE
+    struct in6_addr src_cache_dst;
+    struct in6_addr src_cache_addr;
+    uint64_t src_cache_gen;
+#endif
 };
 
 struct inpcb_table {

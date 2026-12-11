@@ -41,8 +41,13 @@ struct epoll_event_k {
 
 struct epoll;
 
+#define EPOLL_HASH 64
+
 struct epoll_entry {
     struct dlist_node link;
+#ifdef HERMES_NET_UNLOCKED_CTL
+    struct dlist_node hlink;
+#endif
     struct dlist_node rdlink;
     struct dlist_node flink;
     struct poll_waiter w;
@@ -67,6 +72,9 @@ struct epoll {
     spinlock_t lock;
     spinlock_t rdlock;
     int unsafe;
+#ifdef HERMES_NET_UNLOCKED_CTL
+    struct dlist hash[EPOLL_HASH];
+#endif
 };
 
 struct epoll_wait_rec {
@@ -107,6 +115,14 @@ static struct epoll_entry* rd_entry_of(const struct dlist_node* node)
 
 static struct epoll_entry* epoll_find(const struct epoll* ep, const int fd, const struct file_s* f)
 {
+#ifdef HERMES_NET_UNLOCKED_CTL
+    for (struct dlist_node* n = dlist_first(&ep->hash[(unsigned)fd % EPOLL_HASH]); n; n = dlist_next(n)) {
+        struct epoll_entry* e = dlist_entry(n, struct epoll_entry, hlink);
+        if (e->fd == fd && e->file == f)
+            return e;
+    }
+    return nullptr;
+#endif
     for (struct dlist_node* n = dlist_first(&ep->entries); n; n = dlist_next(n)) {
         struct epoll_entry* e = entry_of(n);
         if (e->fd == fd && e->file == f)
@@ -192,6 +208,9 @@ static void ep_entry_free(struct epoll* ep, struct epoll_entry* e)
     }
     dlist_remove(&e->file->ep_links, &e->flink);
     dlist_remove(&ep->entries, &e->link);
+#ifdef HERMES_NET_UNLOCKED_CTL
+    dlist_remove(&ep->hash[(unsigned)e->fd % EPOLL_HASH], &e->hlink);
+#endif
     ep->unsafe -= e->unsafe;
     free(e);
 }
@@ -493,6 +512,10 @@ long sys_epoll_create1(const int flags)
     spinlock_init(&ep->lock, "epoll");
     spinlock_init(&ep->rdlock, "epoll_rd");
     ep->unsafe = 0;
+#ifdef HERMES_NET_UNLOCKED_CTL
+    for (int i = 0; i < EPOLL_HASH; i++)
+        dlist_init(&ep->hash[i]);
+#endif
     const long fd = anon_install(&epoll_fops, ep, flags & EPOLL_CLOEXEC, 0);
     if (fd < 0)
         free(ep);
@@ -569,6 +592,9 @@ static long epoll_ctl_locked(struct epoll* ep, const int op, const int fd, struc
         e->unsafe = !file_poll_mpsafe(f);
         ep->unsafe += e->unsafe;
         dlist_insert_tail(&ep->entries, &e->link);
+#ifdef HERMES_NET_UNLOCKED_CTL
+        dlist_insert_tail(&ep->hash[(unsigned)fd % EPOLL_HASH], &e->hlink);
+#endif
         dlist_insert_tail(&f->ep_links, &e->flink);
         if (e->ph) {
             e->w.events = waiter_events(ev->events);

@@ -13,7 +13,8 @@ enum sockbuf_flags
 {
     SB_WAIT = 0x01,
     SB_NOINTR = 0x02,
-    SB_CANTMORE = 0x04
+    SB_CANTMORE = 0x04,
+    SB_AUTOSIZE = 0x08
 };
 
 #define NETBUF_SOCKADDR 0x0100
@@ -29,6 +30,10 @@ struct sockbuf {
     size_t lowat;
     uint32_t flags;
     spinlock_t lock;
+#ifdef HERMES_TCP_TX_ZEROCOPY
+    struct netbuf* cur;
+    size_t cur_off;
+#endif
 };
 
 void sockbuf_init(struct sockbuf* sb, size_t hiwat);
@@ -44,6 +49,9 @@ size_t sockbuf_space(const struct sockbuf* sb);
 bool sockbuf_writable(const struct sockbuf* sb);
 
 size_t sockbuf_copy(const struct sockbuf* sb, size_t offset, size_t len, void* out);
+#ifdef HERMES_TCP_TX_ZEROCOPY
+struct netbuf* sockbuf_ref_range(struct sockbuf* sb, size_t offset, size_t len, uint32_t max_frags);
+#endif
 
 int sockbuf_wait(struct sockbuf* sb);
 int sockbuf_timedwait(struct sockbuf* sb, uint64_t timeout);

@@ -107,6 +107,7 @@ bool ipv4_addr_is_on(const struct netif* nif, struct in_addr addr);
 int ipv4_addr_set_expiry(struct in_addr addr, uint64_t valid_until);
 void ipv4_ifdetach(struct netif* nif);
 struct in_addr ipv4_select_source(struct netif* nif, struct in_addr dst);
+uint32_t ipv4_addr_generation();
 bool ipv4_is_local(struct in_addr addr);
 bool ipv4_is_broadcast(const struct netif* nif, struct in_addr addr);
 bool ipv4_is_multicast(struct in_addr addr);

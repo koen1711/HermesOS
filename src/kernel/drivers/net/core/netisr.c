@@ -9,20 +9,31 @@
 #include <hardware/timer/tsc.h>
 #include <drivers/stats/kstat.h>
 #include <drivers/net/core/netisr_mode.h>
+#include <drivers/net/core/net_config.h>
 #include <os/errno.h>
 
+#ifdef HERMES_NETISR_BUDGET_SMALL
+#define NETISR_POLL_BUDGET (64 / 8)
+#define NETISR_SOFTINTR_BUDGET (256 / 8)
+#define NETISR_RX_BUDGET (128 / 8)
+#else
 #define NETISR_POLL_BUDGET 64
 #define NETISR_SOFTINTR_BUDGET 256
+#define NETISR_RX_BUDGET 128
+#endif
 #ifndef NETISR_FLOWS
 #define NETISR_FLOWS 8
 #endif
-#define NETISR_RX_BUDGET 128
 #ifndef NETISR_IDLE_POLL_US
 #define NETISR_IDLE_POLL_US 30
 #endif
 #ifndef NETISR_IDLE_POLL_MAX_US
 #define NETISR_IDLE_POLL_MAX_US 100
 #endif
+#ifndef NETISR_HALTPOLL_US
+#define NETISR_HALTPOLL_US 50
+#endif
+#define NETISR_HALTPOLL_RECENT_US 10000
 #define NETISR_MAX_POLLERS 4
 #define NETISR_FLOW_MASK ((1u << NETISR_FLOWS) - 1)
 
@@ -42,6 +53,8 @@ struct netisr_proto_state {
 
 static struct netisr_proto_state protos[NETISR_MAX];
 static netisr_poller_t pollers[NETISR_MAX_POLLERS];
+static netisr_poke_t pokes[NETISR_MAX_POLLERS];
+static uint64_t last_rx_tsc;
 static bool rx_wanted;
 static process_t* netisr_thread;
 static bool thread_kicked;
@@ -227,9 +240,38 @@ static unsigned netisr_drain(const unsigned budget)
     return did;
 }
 
+static bool work_taken_elsewhere();
+static unsigned run_pollers(unsigned budget, bool arm);
+
 void netisr_poll()
 {
+    if (net_rx_poll_enabled() && !work_taken_elsewhere() && __atomic_exchange_n(&rx_wanted, false, __ATOMIC_ACQ_REL)
+        && run_pollers(NETISR_RX_BUDGET, true) >= NETISR_RX_BUDGET)
+        __atomic_store_n(&rx_wanted, true, __ATOMIC_RELEASE);
     netisr_drain(~0u);
+}
+
+int netisr_register_poke(const netisr_poke_t poke)
+{
+    if (!poke)
+        return -EINVAL;
+    for (int i = 0; i < NETISR_MAX_POLLERS; i++) {
+        netisr_poke_t expected = nullptr;
+        if (__atomic_compare_exchange_n(&pokes[i], &expected, poke, false, __ATOMIC_RELEASE, __ATOMIC_RELAXED))
+            return 0;
+    }
+    return -ENOSPC;
+}
+
+static bool run_pokes()
+{
+    bool found = false;
+    for (int i = 0; i < NETISR_MAX_POLLERS; i++) {
+        const netisr_poke_t poke = __atomic_load_n(&pokes[i], __ATOMIC_ACQUIRE);
+        if (poke && poke())
+            found = true;
+    }
+    return found;
 }
 
 int netisr_register_poller(const netisr_poller_t poller)
@@ -266,6 +308,22 @@ static bool work_taken_elsewhere()
 bool netisr_wanted()
 {
     return !work_taken_elsewhere() && work_waiting();
+}
+
+bool netisr_halt_poll()
+{
+    if (!net_rx_poll_enabled() || !NETISR_HALTPOLL_US || work_taken_elsewhere())
+        return false;
+    const uint64_t now = tsc_read();
+    if (now - __atomic_load_n(&last_rx_tsc, __ATOMIC_RELAXED) > tsc_ticks_from_micros(NETISR_HALTPOLL_RECENT_US))
+        return false;
+    const uint64_t deadline = now + tsc_ticks_from_micros(NETISR_HALTPOLL_US);
+    do {
+        if (process_ready_pending() || work_waiting() || run_pokes())
+            return true;
+        asm volatile("pause");
+    } while (tsc_read() < deadline);
+    return false;
 }
 
 static void kick_thread()
@@ -325,6 +383,8 @@ static bool netisr_run(const bool idle)
         else
             asm volatile("pause");
     }
+    if (net_rx_poll_enabled() && polled)
+        __atomic_store_n(&last_rx_tsc, tsc_read(), __ATOMIC_RELAXED);
     if (polled || drained) {
         kstat_inc(KSTAT_netisr_runs);
         kstat_add_since(KSTAT_netisr_tsc, started);
@@ -383,13 +443,14 @@ void netisr_softintr()
     }
 
     const process_t* current = scheduler_get()->current;
-    if (current && current->pid != IDLE_PROC_PID
+    if (netisr_idle_kick_enabled() && current && current->pid != IDLE_PROC_PID
         && (__atomic_load_n(&rx_wanted, __ATOMIC_ACQUIRE) || netisr_pending()) && process_kick_idle_other())
         return;
 
     if (netisr_run(!current || current->pid == IDLE_PROC_PID)) {
         __atomic_store_n(&rx_wanted, true, __ATOMIC_RELEASE);
-        process_kick_idle_other();
+        if (netisr_idle_kick_enabled())
+            process_kick_idle_other();
     }
 }
 

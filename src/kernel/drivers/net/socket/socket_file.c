@@ -82,7 +82,11 @@ int socket_file_close(struct file_s* f)
 {
     inode_t* node = f->node;
     struct socket* so = node->private_data;
+#ifdef HERMES_NET_UNLOCKED_CTL
+    const bool locked = !sock_mpsafe(so) && net_lock_enter();
+#else
     const bool locked = net_lock_enter();
+#endif
     sock_lock(so);
     so->fd = -1;
     sock_unlock(so);

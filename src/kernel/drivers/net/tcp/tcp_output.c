@@ -10,6 +10,7 @@
 #include <drivers/net/core/byteorder.h>
 #include <drivers/net/core/netbuf.h>
 #include <drivers/net/core/netif.h>
+#include <drivers/net/core/net_config.h>
 #include <hardware/memory/alloc.h>
 #include <os/errno.h>
 
@@ -104,13 +105,13 @@ static size_t tcp_build_opts(const struct tcpcb* tp, const uint8_t flags, uint8_
     if (flags & TH_SYN) {
         to.flags |= TOF_MSS;
         to.mss = tcp_local_mss(tp);
-        if (offer && (active || (tp->t_flags & TF_RCVD_SCALE))) {
+        if (tcp_wscale_enabled() && offer && (active || (tp->t_flags & TF_RCVD_SCALE))) {
             to.flags |= TOF_SCALE;
             to.wscale = tp->req_rcv_scale;
         }
-        if (offer && (active || (tp->t_flags & TF_SACK_PERMIT)))
+        if (tcp_sack_enabled() && offer && (active || (tp->t_flags & TF_SACK_PERMIT)))
             to.flags |= TOF_SACKPERM;
-        if (offer && (active || (tp->t_flags & TF_RCVD_TSTMP)))
+        if (tcp_timestamps_enabled() && offer && (active || (tp->t_flags & TF_RCVD_TSTMP)))
             to.flags |= TOF_TS;
     } else {
         if (tp->t_flags & TF_RCVD_TSTMP)
@@ -330,9 +331,17 @@ static void tcp_copy_payload(const struct socket* so, const uint32_t off, const 
         memset(out + copied, 0, len - copied);
 }
 
-static bool tcp_build_gso_payload(const struct socket* so, const struct tcp_txplan* tx, const uint32_t maxseg,
+static bool tcp_build_gso_payload(struct socket* so, const struct tcp_txplan* tx, const uint32_t maxseg,
                                   struct netbuf* nb)
 {
+#ifdef HERMES_TCP_TX_ZEROCOPY
+    struct netbuf* payload = sockbuf_ref_range(&so->snd, tx->off, tx->len, TCP_GSO_MAX_SEGS);
+    if (payload) {
+        nb->next = payload;
+        nb->gso_size = (uint16_t)maxseg;
+        return true;
+    }
+#endif
     struct netbuf* last = nb;
     for (uint32_t done = 0; done < tx->len; done += maxseg) {
         const uint32_t n = tx->len - done < maxseg ? tx->len - done : maxseg;
@@ -353,7 +362,12 @@ static struct netbuf* tcp_build_segment(const struct tcpcb* tp, const struct tcp
                                         const uint32_t maxseg)
 {
     const bool gso = tx->len > maxseg;
+#ifdef HERMES_TCP_FASTPATH
+    const bool small = !gso && NETBUF_HEADROOM + TCP_HEADER_LEN + optlen + tx->len <= NETBUF_SIZE;
+    struct netbuf* nb = gso || small ? netbuf_alloc(true) : netbuf_alloc_cluster(true);
+#else
     struct netbuf* nb = gso ? netbuf_alloc(true) : netbuf_alloc_cluster(true);
+#endif
     if (!nb)
         return nullptr;
 
@@ -474,7 +488,7 @@ int tcp_output(struct tcpcb* tp)
         return 0;
     }
     const bool idle = tp->snd_max == tp->snd_una;
-    if (idle && TCPS_HAVEESTABLISHED(tp->state) && tp->cc->after_idle &&
+    if (tcp_idle_restart_enabled() && idle && TCPS_HAVEESTABLISHED(tp->state) && tp->cc->after_idle &&
         tcp_now_ms() - tp->t_rcvtime >= tp->rto)
         tp->cc->after_idle(tp);
 

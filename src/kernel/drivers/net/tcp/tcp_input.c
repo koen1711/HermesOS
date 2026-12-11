@@ -8,11 +8,15 @@
 #include <drivers/net/inpcb/inpcb.h>
 #include <drivers/net/socket/socket.h>
 #include <drivers/net/core/byteorder.h>
+#include <drivers/net/core/net_config.h>
 #include <drivers/net/core/netbuf.h>
 #include <hardware/memory/alloc.h>
 #include <os/errno.h>
 
 #define TCP_PAWS_IDLE_MS (24ull * 24 * 60 * 60 * 1000)  // RFC 7323 5.5
+#ifndef TCP_DUPACK_THRESH
+#define TCP_DUPACK_THRESH 3
+#endif
 
 struct tcp_seg {
     struct tcp_header* th;
@@ -233,6 +237,21 @@ static int tcp_reassemble_pull(struct tcpcb* tp)
 
 int tcp_reassemble(struct tcpcb* tp, struct tcp_header* th, struct netbuf* nb, const uint32_t len)
 {
+#ifdef HERMES_TCP_FASTPATH
+    if (th && !tp->reassemble_queue && th->seq == tp->rcv_nxt) {
+        struct socket* so = tp->inp->socket;
+        tp->rcv_nxt += len;
+        TCPSTAT_INC(rcvpack);
+        TCPSTAT_ADD(rcvbyte, len);
+        if (len && so && !(so->state & SS_CANTRCVMORE)) {
+            sockbuf_append(&so->rcv, nb);
+            sock_wakeup(so, VFS_POLLIN);
+        } else {
+            netbuf_free_chain(nb);
+        }
+        return th->flags & TH_FIN;
+    }
+#endif
     if (th)
         tcp_reassemble_insert(tp, th->seq, len, th->flags & TH_FIN, nb);
     return tcp_reassemble_pull(tp);
@@ -241,17 +260,17 @@ int tcp_reassemble(struct tcpcb* tp, struct tcp_header* th, struct netbuf* nb, c
 static void tcp_apply_syn_opts(struct tcpcb* tp, const struct tcp_opts* to)
 {
     if (!(tp->t_flags & TF_NOOPT)) {
-        if (to->flags & TOF_SCALE) {
+        if (tcp_wscale_enabled() && (to->flags & TOF_SCALE)) {
             tp->t_flags |= TF_RCVD_SCALE;
             tp->snd_scale = to->wscale;
             tp->rcv_scale = tp->req_rcv_scale;
         }
-        if (to->flags & TOF_TS) {
+        if (tcp_timestamps_enabled() && (to->flags & TOF_TS)) {
             tp->t_flags |= TF_RCVD_TSTMP;
             tp->ts_recent = to->ts_val;
             tp->ts_recent_age = tcp_now_ms();
         }
-        if (to->flags & TOF_SACKPERM)
+        if (tcp_sack_enabled() && (to->flags & TOF_SACKPERM))
             tp->t_flags |= TF_SACK_PERMIT;
     }
     tcp_mss_update(tp, (to->flags & TOF_MSS) ? to->mss : 0);
@@ -524,7 +543,7 @@ static void tcp_dupack(struct tcpcb* tp, const struct tcp_seg* seg)
             tp->snd_cwnd += tp->mss;
         return;
     }
-    if (++tp->dupacks == 3 && SEQ_GT(th->ack, tp->snd_recover))
+    if (++tp->dupacks == TCP_DUPACK_THRESH && SEQ_GT(th->ack, tp->snd_recover))
         tcp_enter_recovery(tp);
 }
 
@@ -575,6 +594,7 @@ static void tcp_new_ack(struct tcpcb* tp, const struct tcp_seg* seg)
     if (!(tp->t_flags & TF_FASTRECOVERY)) {
         tp->dupacks = 0;
         tp->cc->ack_received(tp, acked);
+        tcp_sndbuf_expand(tp);
     } else if (SEQ_LT(ack, tp->snd_recover)) {
         tcp_partial_ack(tp, ack);
     } else {
@@ -591,7 +611,11 @@ static void tcp_new_ack(struct tcpcb* tp, const struct tcp_seg* seg)
     if (ack == tp->snd_max)
         tcp_timer_stop(tp, TCPT_REXMT);
     else if (!tcp_timer_active(tp, TCPT_PERSIST))
+#ifdef HERMES_TCP_FASTPATH
+        tcp_timer_extend_rexmt(tp, tcp_rexmt_ms(tp));
+#else
         tcp_timer_activate(tp, TCPT_REXMT, tcp_rexmt_ms(tp));
+#endif
 }
 
 static enum tcp_ack_result tcp_our_fin_acked(struct tcpcb* tp)
@@ -679,7 +703,7 @@ static void tcp_process_fin(struct tcpcb* tp)
 
 static void tcp_schedule_ack(struct tcpcb* tp, const bool delay)
 {
-    if (!delay || (tp->t_flags & TF_DELACK)) {
+    if (!tcp_delack_enabled() || !delay || (tp->t_flags & TF_DELACK)) {
         tp->t_flags |= TF_ACKNOW;
         return;
     }
@@ -705,6 +729,8 @@ static bool tcp_process_data(struct tcpcb* tp, struct tcp_seg* seg)
         TCPSTAT_INC(rcvoopack);
     const int fin = tcp_reassemble(tp, th, seg->data, seg->len);
     seg->data = nullptr;
+    if (in_order && seg->len)
+        tcp_rcv_rtt_measure(tp);
     if (seg->len)
         tcp_schedule_ack(tp, in_order && seg->len < 2u * tp->mss);
     if (fin)

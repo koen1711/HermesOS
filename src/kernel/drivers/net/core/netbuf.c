@@ -8,6 +8,7 @@
 #include <utils/sync/spinlock.h>
 #include <drivers/net/core/byteorder.h>
 #include <drivers/net/core/checksum.h>
+#include <drivers/net/core/net_config.h>
 
 void netbuf_initialize()
 {
@@ -26,7 +27,7 @@ static struct netbuf* netbuf_setup(struct netbuf* nb, const size_t size, const b
 #define NB_BATCH 32
 #define NB_DEPOT_MAX 64
 
-enum { NB_SMALL, NB_CLUSTER, NB_CLASSES };
+enum { NB_SMALL, NB_CLUSTER, NB_BIG, NB_CLASSES };
 
 struct nb_cache {
     struct netbuf* head;
@@ -50,6 +51,8 @@ static int nb_class(const struct netbuf* nb)
         return -1;
     if (nb->buf_size == NETBUF_SIZE)
         return NB_SMALL;
+    if (nb->buf_size == NETBUF_BIG_SIZE)
+        return NB_BIG;
     return nb->buf_size == NETBUF_CLUSTER_SIZE ? NB_CLUSTER : -1;
 }
 
@@ -84,7 +87,14 @@ static void nb_depot_put(const int cls, struct netbuf* chain)
 
 static struct netbuf* netbuf_alloc_sized(const size_t size, const bool pkthdr)
 {
-    const int cls = size == NETBUF_SIZE ? NB_SMALL : NB_CLUSTER;
+    if (!netbuf_cache_enabled()) {
+        struct netbuf* nb = malloc(sizeof(struct netbuf) + size);
+        if (!nb)
+            return nullptr;
+        memset(nb, 0, sizeof(struct netbuf));
+        return netbuf_setup(nb, size, pkthdr);
+    }
+    const int cls = size == NETBUF_SIZE ? NB_SMALL : size == NETBUF_BIG_SIZE ? NB_BIG : NB_CLUSTER;
     const uint64_t flags = irq_save();
     struct nb_cache* cache = &nb_caches[cpu_this()->index].c[cls];
     struct netbuf* nb = cache->head;
@@ -114,6 +124,11 @@ struct netbuf* netbuf_alloc_cluster(bool pkthdr)
     return netbuf_alloc_sized(NETBUF_CLUSTER_SIZE, pkthdr);
 }
 
+struct netbuf* netbuf_alloc_big(bool pkthdr)
+{
+    return netbuf_alloc_sized(NETBUF_BIG_SIZE, pkthdr);
+}
+
 struct netbuf* netbuf_alloc_packet(const size_t len)
 {
     const bool small = len + NETBUF_HEADROOM <= NETBUF_SIZE;
@@ -136,8 +151,49 @@ struct netbuf* netbuf_alloc_packet(const size_t len)
     return head;
 }
 
+static void netbuf_release(struct netbuf* nb);
+
 void netbuf_free(struct netbuf* nb)
 {
+#ifdef HERMES_TCP_TX_ZEROCOPY
+    if (nb->flags & NETBUF_REF) {
+        struct netbuf* owner = nb->ref_owner;
+        nb->flags &= ~NETBUF_REF;
+        nb->ref_owner = nullptr;
+        nb->buf = (uint8_t*)(nb + 1);
+        nb->buf_size = NETBUF_SIZE;
+        netbuf_release(nb);
+        nb = owner;
+    }
+    if (__atomic_load_n(&nb->ref_extra, __ATOMIC_ACQUIRE) && __atomic_sub_fetch(&nb->ref_extra, 1, __ATOMIC_ACQ_REL) >= 0)
+        return;
+#endif
+    netbuf_release(nb);
+}
+
+#ifdef HERMES_TCP_TX_ZEROCOPY
+struct netbuf* netbuf_ref(struct netbuf* owner, uint8_t* data, const size_t len)
+{
+    if (owner->flags & NETBUF_REF)
+        owner = owner->ref_owner;
+    struct netbuf* r = netbuf_alloc(false);
+    if (!r)
+        return nullptr;
+    __atomic_add_fetch(&owner->ref_extra, 1, __ATOMIC_ACQ_REL);
+    r->flags |= NETBUF_REF;
+    r->ref_owner = owner;
+    r->buf = r->data = data;
+    r->buf_size = r->len = len;
+    return r;
+}
+#endif
+
+static void netbuf_release(struct netbuf* nb)
+{
+    if (!netbuf_cache_enabled()) {
+        free(nb);
+        return;
+    }
     const int cls = nb_class(nb);
     if (cls < 0) {
         free(nb);
@@ -177,7 +233,7 @@ static size_t netbuf_trailing_space(const struct netbuf* nb)
 
 static void netbuf_move_pkthdr(struct netbuf* to, struct netbuf* from)
 {
-    to->flags = (to->flags & NETBUF_EXT) | (from->flags & ~NETBUF_EXT) | NETBUF_PKTHDR;
+    to->flags = (to->flags & (NETBUF_EXT | NETBUF_REF)) | (from->flags & ~(NETBUF_EXT | NETBUF_REF)) | NETBUF_PKTHDR;
     to->next_pkt = from->next_pkt;
     to->pkt_len = from->pkt_len;
     to->rcvif = from->rcvif;
@@ -383,7 +439,7 @@ struct netbuf* netbuf_dup(const struct netbuf* nb)
             return nullptr;
         }
     }
-    copy->flags |= nb->flags & ~NETBUF_EXT;
+    copy->flags |= nb->flags & ~(NETBUF_EXT | NETBUF_REF);
     copy->rcvif = nb->rcvif;
     copy->csum_flags = nb->csum_flags;
     copy->l3_offset = nb->l3_offset;

@@ -603,6 +603,11 @@ static bool runs_unlocked(const interrupt_context* c)
         case SYSCALL_NANOSLEEP:
         case SYSCALL_CLOCK_NANOSLEEP:
             return true;
+#ifdef HERMES_NET_UNLOCKED_CTL
+        case SYSCALL_EPOLL_CTL:
+        case SYSCALL_CLOSE:
+            return true;
+#endif
         default:
             return false;
     }

@@ -8,6 +8,8 @@
 #include <drivers/net/inpcb/inpcb.h>
 #include <drivers/net/socket/socket.h>
 #include <drivers/net/core/netbuf.h>
+#include <drivers/net/core/net_config.h>
+#include <hardware/timer/tsc.h>
 #include <drivers/net/core/random.h>
 #include <drivers/net/core/netif.h>
 #include <drivers/net/core/route.h>
@@ -51,7 +53,10 @@ void tcp_table_read_unlock(const uint64_t flags)
 
 static uint8_t tcp_pick_rcv_scale(const struct socket* so)
 {
-    const size_t hiwat = so ? so->rcv.hiwat : 0;
+    size_t hiwat = so ? so->rcv.hiwat : 0;
+    if (so && tcp_autotune_enabled() && (__atomic_load_n(&so->rcv.flags, __ATOMIC_RELAXED) & SB_AUTOSIZE) &&
+        hiwat < TCP_RMEM_MAX)
+        hiwat = TCP_RMEM_MAX;
     uint8_t scale = 0;
     while (scale < TCP_MAX_WINSHIFT && (65535ul << scale) < hiwat)
         scale++;
@@ -66,8 +71,12 @@ struct tcpcb* tcp_newtcpcb(struct inpcb* inp)
     tp->inp = inp;
     tp->t_so = inp->socket;
     tp->state = TCPS_CLOSED;
-    for (int i = 0; i < TCPT_COUNT; i++)
+    for (int i = 0; i < TCPT_COUNT; i++) {
         callout_init(&tp->timers[i]);
+#ifdef HERMES_TCP_FASTPATH
+        tp->timers[i].mpsafe = !net_giant_lock();
+#endif
+    }
     tp->mss = (inp->flags & INPCB_IPV6) ? TCP_DEFAULT_MSS6 : TCP_DEFAULT_MSS;
     tp->rto = TCP_RTO_INITIAL_MS;
     tp->req_rcv_scale = tcp_pick_rcv_scale(inp->socket);
@@ -193,6 +202,12 @@ void tcp_established(struct tcpcb* tp)
     TCPSTAT_INC(connects);
     if (tp->cc->conn_init)
         tp->cc->conn_init(tp);
+    if (tcp_autotune_enabled()) {
+        const uint32_t init = 10u * tp->mss;
+        tp->rcvq_space = so && so->rcv.hiwat < init ? (uint32_t)so->rcv.hiwat : init;
+        tp->rcvq_seq = tp->rcv_nxt;
+        tp->rcvq_t0 = tsc_micros();
+    }
     tcp_timer_activate(tp, TCPT_KEEP, TCP_KEEPIDLE_MS);
     if (so && !(tp->inp->flags & INPCB_DETACHED))
         sock_is_connected(so);
@@ -305,4 +320,64 @@ uint16_t tcp_local_mss(const struct tcpcb* tp)
         netif_rele(nh.nif);
     const uint32_t mss = mtu - (v4 ? IPV4_HEADER_LEN : IPV6_HEADER_LEN) - TCP_HEADER_LEN;
     return mss < TCP_MAX_PAYLOAD ? mss : TCP_MAX_PAYLOAD;
+}
+
+static bool tcp_sb_autosize(const struct sockbuf* sb)
+{
+    return __atomic_load_n(&sb->flags, __ATOMIC_RELAXED) & SB_AUTOSIZE;
+}
+
+void tcp_rcv_rtt_measure(struct tcpcb* tp)
+{
+    if (!tcp_autotune_enabled())
+        return;
+    if (tp->rcv_rtt_t0 && SEQ_LT(tp->rcv_nxt, tp->rcv_rtt_seq))
+        return;
+    const uint64_t now = tsc_micros();
+    if (tp->rcv_rtt_t0) {
+        uint64_t sample = now - tp->rcv_rtt_t0;
+        if (!sample)
+            sample = 1;
+        if (!tp->rcv_rtt_us || sample < tp->rcv_rtt_us)
+            tp->rcv_rtt_us = sample > 0xffffffffu ? 0xffffffffu : (uint32_t)sample;
+    }
+    tp->rcv_rtt_seq = tp->rcv_nxt + (tp->rcv_wnd ? tp->rcv_wnd : 1);
+    tp->rcv_rtt_t0 = now;
+}
+
+void tcp_rcv_space_adjust(struct tcpcb* tp)
+{
+    struct socket* so = tp->inp->socket;
+    if (!tcp_autotune_enabled() || !so || !TCPS_HAVEESTABLISHED(tp->state) || !tp->rcv_rtt_us)
+        return;
+    const uint64_t now = tsc_micros();
+    if (now - tp->rcvq_t0 < tp->rcv_rtt_us)
+        return;
+    const tcp_seq copied_seq = tp->rcv_nxt - (tcp_seq)so->rcv.cc;
+    const uint32_t copied = copied_seq - tp->rcvq_seq;
+    if (copied > tp->rcvq_space) {
+        if (tcp_sb_autosize(&so->rcv) && tp->rcvq_space) {
+            uint64_t win = 2ull * copied + 16ull * tp->mss;
+            win += 2 * (win * (copied - tp->rcvq_space) / tp->rcvq_space);
+            if (win > TCP_RMEM_MAX)
+                win = TCP_RMEM_MAX;
+            if (win > so->rcv.hiwat)
+                so->rcv.hiwat = win;
+        }
+        tp->rcvq_space = copied;
+    }
+    tp->rcvq_seq = copied_seq;
+    tp->rcvq_t0 = now;
+}
+
+void tcp_sndbuf_expand(struct tcpcb* tp)
+{
+    struct socket* so = tp->inp->socket;
+    if (!tcp_autotune_enabled() || !so || !tcp_sb_autosize(&so->snd))
+        return;
+    uint64_t want = 2ull * tp->snd_cwnd;
+    if (want > TCP_WMEM_MAX)
+        want = TCP_WMEM_MAX;
+    if (want > so->snd.hiwat)
+        so->snd.hiwat = want;
 }
