@@ -19,6 +19,7 @@
 #include <drivers/net/net.h>
 #include <hardware/interrupts/irq.h>
 #include <hardware/disks/virtio_blk.h>
+#include <hardware/network/virtio/virtio_net.h>
 #include <drivers/stats/kstat.h>
 #include <drivers/net/core/netisr.h>
 
@@ -50,6 +51,7 @@ void kernel_main(void* multiboot_info_ptr)
     lfb_initialize();
     terminal_start_refresh();
     smp_initialize();
+    virtio_net_start();
     kstat_initialize();
     netisr_start();
 #ifdef HERMES_PROFILER

@@ -62,6 +62,7 @@ option(HERMES_TCP_ABC "Grow cwnd by bytes acknowledged (RFC 3465, Linux-style): 
 option(HERMES_TCP_TX_ZEROCOPY "TCP GSO frames reference the send buffer's clusters instead of copying each MSS into a new cluster" OFF)
 option(HERMES_UDP_MPSAFE "UDP without the net lock: read-locked lookups, an mpsafe RX flow queue, TX checksum offload and a cached source address" OFF)
 option(HERMES_TCP_FASTPATH "TCP per-segment shortcuts: in-order data without a reassembly entry, lazy REXMT re-arm, mpsafe timers, 256-byte buffers for small segments" OFF)
+option(HERMES_VIRTIO_IRQFD "virtio-net sets DRIVER_OK only after the MSI-X upgrade, so QEMU wires vhost interrupts straight into KVM (irqfd) instead of relaying each one through its main loop (OFF: DRIVER_OK at probe, before MSI-X)" OFF)
 option(HERMES_NET_UNLOCKED_CTL "epoll_ctl and close without the kernel lock, socket close without the net lock for mpsafe protocols, hashed epoll fd lookup" OFF)
 set(HERMES_TCP_DUPACK_THRESH 3 CACHE STRING "Duplicate ACKs that trigger fast retransmit")
 option(HERMES_VIRTIO_EVENT_IDX "Negotiate VIRTIO_RING_F_EVENT_IDX with virtio-net (OFF: flags-based notification suppression)" ON)
@@ -81,7 +82,7 @@ foreach(_num HERMES_TCP_RTO_MIN_MS HERMES_TCP_DUPACK_THRESH HERMES_INPCB_HASH HE
     endif()
 endforeach()
 
-set(HERMES_CONFIG_STRING "page=${HERMES_PAGE_SIZE},sched=${HERMES_SCHED_POLICY},hz=${HERMES_SCHED_HZ},netisr=${HERMES_NETISR_MODE},offload=${HERMES_NET_OFFLOAD},txbatch=${HERMES_NET_TX_BATCH},flows=${HERMES_NETISR_FLOWS},locking=${HERMES_NET_LOCKING},vfs=${HERMES_VFS_MODEL},unikernel=${HERMES_UNIKERNEL},idlepoll=${HERMES_NETISR_IDLE_POLL_US},sack=${HERMES_TCP_SACK},ts=${HERMES_TCP_TIMESTAMPS},wscale=${HERMES_TCP_WSCALE},iw=${HERMES_TCP_INIT_CWND},rtomin=${HERMES_TCP_RTO_MIN_MS},delack=${HERMES_TCP_DELACK},idlerestart=${HERMES_TCP_IDLE_RESTART},tcpbuf=${HERMES_TCP_BUF},dupthresh=${HERMES_TCP_DUPACK_THRESH},evidx=${HERMES_VIRTIO_EVENT_IDX},mrgrxbuf=${HERMES_VIRTIO_MRG_RXBUF},indirect=${HERMES_VIRTIO_INDIRECT},nbcache=${HERMES_NETBUF_CACHE},budget=${HERMES_NETISR_BUDGET},inpcbhash=${HERMES_INPCB_HASH},idlekick=${HERMES_NETISR_IDLE_KICK},irq=${HERMES_IRQ_ROUTING},autotune=${HERMES_TCP_AUTOTUNE},rmem=${HERMES_TCP_RMEM_INIT_KIB}/${HERMES_TCP_RMEM_MAX_KIB},wmem=${HERMES_TCP_WMEM_MAX_KIB},abc=${HERMES_TCP_ABC},rxpoll=${HERMES_NET_RX_POLL},haltpoll=${HERMES_NET_HALTPOLL_US},lazyfpu=${HERMES_LAZY_FPU},lazytlb=${HERMES_LAZY_TLB},global=${HERMES_MMU_GLOBAL},txzc=${HERMES_TCP_TX_ZEROCOPY},udpmpsafe=${HERMES_UDP_MPSAFE},rxbatch=${HERMES_VIRTIO_RX_BATCH},rxbuf=${HERMES_VIRTIO_RX_BUF},txdirect=${HERMES_VIRTIO_TX_DIRECT},tcpfast=${HERMES_TCP_FASTPATH},unlockedctl=${HERMES_NET_UNLOCKED_CTL}")
+set(HERMES_CONFIG_STRING "page=${HERMES_PAGE_SIZE},sched=${HERMES_SCHED_POLICY},hz=${HERMES_SCHED_HZ},netisr=${HERMES_NETISR_MODE},offload=${HERMES_NET_OFFLOAD},txbatch=${HERMES_NET_TX_BATCH},flows=${HERMES_NETISR_FLOWS},locking=${HERMES_NET_LOCKING},vfs=${HERMES_VFS_MODEL},unikernel=${HERMES_UNIKERNEL},idlepoll=${HERMES_NETISR_IDLE_POLL_US},sack=${HERMES_TCP_SACK},ts=${HERMES_TCP_TIMESTAMPS},wscale=${HERMES_TCP_WSCALE},iw=${HERMES_TCP_INIT_CWND},rtomin=${HERMES_TCP_RTO_MIN_MS},delack=${HERMES_TCP_DELACK},idlerestart=${HERMES_TCP_IDLE_RESTART},tcpbuf=${HERMES_TCP_BUF},dupthresh=${HERMES_TCP_DUPACK_THRESH},evidx=${HERMES_VIRTIO_EVENT_IDX},mrgrxbuf=${HERMES_VIRTIO_MRG_RXBUF},indirect=${HERMES_VIRTIO_INDIRECT},nbcache=${HERMES_NETBUF_CACHE},budget=${HERMES_NETISR_BUDGET},inpcbhash=${HERMES_INPCB_HASH},idlekick=${HERMES_NETISR_IDLE_KICK},irq=${HERMES_IRQ_ROUTING},autotune=${HERMES_TCP_AUTOTUNE},rmem=${HERMES_TCP_RMEM_INIT_KIB}/${HERMES_TCP_RMEM_MAX_KIB},wmem=${HERMES_TCP_WMEM_MAX_KIB},abc=${HERMES_TCP_ABC},rxpoll=${HERMES_NET_RX_POLL},haltpoll=${HERMES_NET_HALTPOLL_US},lazyfpu=${HERMES_LAZY_FPU},lazytlb=${HERMES_LAZY_TLB},global=${HERMES_MMU_GLOBAL},txzc=${HERMES_TCP_TX_ZEROCOPY},udpmpsafe=${HERMES_UDP_MPSAFE},rxbatch=${HERMES_VIRTIO_RX_BATCH},rxbuf=${HERMES_VIRTIO_RX_BUF},txdirect=${HERMES_VIRTIO_TX_DIRECT},tcpfast=${HERMES_TCP_FASTPATH},unlockedctl=${HERMES_NET_UNLOCKED_CTL},irqfd=${HERMES_VIRTIO_IRQFD}")
 set(HERMES_MODE_DEFINITIONS
     HERMES_CONFIG_STRING="${HERMES_CONFIG_STRING}"
     HERMES_SCHED_HZ=${HERMES_SCHED_HZ}
@@ -168,6 +169,9 @@ if(HERMES_TCP_FASTPATH)
 endif()
 if(HERMES_NET_UNLOCKED_CTL)
     list(APPEND HERMES_MODE_DEFINITIONS HERMES_NET_UNLOCKED_CTL)
+endif()
+if(HERMES_VIRTIO_IRQFD)
+    list(APPEND HERMES_MODE_DEFINITIONS HERMES_VIRTIO_IRQFD)
 endif()
 foreach(_flag EVENT_IDX MRG_RXBUF INDIRECT)
     if(NOT HERMES_VIRTIO_${_flag})
