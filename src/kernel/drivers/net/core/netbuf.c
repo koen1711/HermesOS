@@ -378,7 +378,11 @@ bool netbuf_append(struct netbuf* nb, const void* data, const size_t len)
     left -= n;
 
     while (left) {
+#ifdef HERMES_NETBUF_APPEND_JUMBO
+        struct netbuf* b = left > NETBUF_BIG_SIZE ? netbuf_alloc_jumbo(false) : netbuf_alloc_cluster(false);
+#else
         struct netbuf* b = netbuf_alloc_cluster(false);
+#endif
         if (!b)
             break;
         n = netbuf_trailing_space(b);
