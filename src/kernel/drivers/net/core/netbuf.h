@@ -9,6 +9,7 @@
 #define NETBUF_SIZE         256
 #define NETBUF_CLUSTER_SIZE 2048
 #define NETBUF_BIG_SIZE     4096
+#define NETBUF_JUMBO_SIZE   16384
 #define NETBUF_HEADROOM     64
 
 enum netbuf_flags
@@ -59,6 +60,7 @@ void netbuf_initialize();
 struct netbuf* netbuf_alloc(bool pkthdr);
 struct netbuf* netbuf_alloc_cluster(bool pkthdr);
 struct netbuf* netbuf_alloc_big(bool pkthdr);
+struct netbuf* netbuf_alloc_jumbo(bool pkthdr);
 
 struct netbuf* netbuf_alloc_packet(size_t len);
 void netbuf_free(struct netbuf* nb);

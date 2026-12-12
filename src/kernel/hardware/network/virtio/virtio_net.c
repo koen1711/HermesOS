@@ -107,7 +107,9 @@ static void vnet_rx_post(struct vnet_device* dev, struct netbuf* nb)
 
 static struct netbuf* vnet_rx_alloc()
 {
-#ifdef HERMES_VIRTIO_RX_BUF_4K
+#if defined(HERMES_VIRTIO_RX_BUF_16K)
+    return netbuf_alloc_jumbo(true);
+#elif defined(HERMES_VIRTIO_RX_BUF_4K)
     return netbuf_alloc_big(true);
 #else
     return netbuf_alloc_cluster(true);

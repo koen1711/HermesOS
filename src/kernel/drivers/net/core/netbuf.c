@@ -27,7 +27,9 @@ static struct netbuf* netbuf_setup(struct netbuf* nb, const size_t size, const b
 #define NB_BATCH 32
 #define NB_DEPOT_MAX 64
 
-enum { NB_SMALL, NB_CLUSTER, NB_BIG, NB_CLASSES };
+enum { NB_SMALL, NB_CLUSTER, NB_BIG, NB_JUMBO, NB_CLASSES };
+
+static const uint32_t nb_depot_max[NB_CLASSES] = {NB_DEPOT_MAX, NB_DEPOT_MAX, NB_DEPOT_MAX, NB_DEPOT_MAX / 8};
 
 struct nb_cache {
     struct netbuf* head;
@@ -53,6 +55,8 @@ static int nb_class(const struct netbuf* nb)
         return NB_SMALL;
     if (nb->buf_size == NETBUF_BIG_SIZE)
         return NB_BIG;
+    if (nb->buf_size == NETBUF_JUMBO_SIZE)
+        return NB_JUMBO;
     return nb->buf_size == NETBUF_CLUSTER_SIZE ? NB_CLUSTER : -1;
 }
 
@@ -71,7 +75,7 @@ static struct netbuf* nb_depot_take(const int cls)
 static void nb_depot_put(const int cls, struct netbuf* chain)
 {
     spinlock_acquire(&nb_depots[cls].lock);
-    const bool room = nb_depots[cls].nchains < NB_DEPOT_MAX;
+    const bool room = nb_depots[cls].nchains < nb_depot_max[cls];
     if (room) {
         chain->next_pkt = nb_depots[cls].chains;
         nb_depots[cls].chains = chain;
@@ -94,7 +98,8 @@ static struct netbuf* netbuf_alloc_sized(const size_t size, const bool pkthdr)
         memset(nb, 0, sizeof(struct netbuf));
         return netbuf_setup(nb, size, pkthdr);
     }
-    const int cls = size == NETBUF_SIZE ? NB_SMALL : size == NETBUF_BIG_SIZE ? NB_BIG : NB_CLUSTER;
+    const int cls = size == NETBUF_SIZE ? NB_SMALL : size == NETBUF_BIG_SIZE ? NB_BIG
+                  : size == NETBUF_JUMBO_SIZE ? NB_JUMBO : NB_CLUSTER;
     const uint64_t flags = irq_save();
     struct nb_cache* cache = &nb_caches[cpu_this()->index].c[cls];
     struct netbuf* nb = cache->head;
@@ -127,6 +132,11 @@ struct netbuf* netbuf_alloc_cluster(bool pkthdr)
 struct netbuf* netbuf_alloc_big(bool pkthdr)
 {
     return netbuf_alloc_sized(NETBUF_BIG_SIZE, pkthdr);
+}
+
+struct netbuf* netbuf_alloc_jumbo(bool pkthdr)
+{
+    return netbuf_alloc_sized(NETBUF_JUMBO_SIZE, pkthdr);
 }
 
 struct netbuf* netbuf_alloc_packet(const size_t len)
