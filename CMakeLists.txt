@@ -44,6 +44,7 @@ option(HERMES_LAZY_FPU "Context switch skips FPU save/restore and FS_BASE writes
 option(HERMES_LAZY_TLB "Kernel threads and idle keep the previous address space, so user -> idle -> same user needs no CR3 reload" OFF)
 option(HERMES_MMU_GLOBAL "Map the kernel image and direct map Global (CR4.PGE), so a CR3 reload keeps their TLB entries" OFF)
 option(HERMES_KSTAT "Per-CPU counters and PMU events at /dev/kstat" OFF)
+option(HERMES_KSTAT_PMU "With HERMES_KSTAT: program and read the guest PMU too (OFF: software counters only; under KVM running guest PMU counters make every VM exit and vCPU halt dearer and take the counters host perf would use)" ON)
 
 # Network-stack ablation switches: each default is the stack as it always was.
 option(HERMES_TCP_SACK "Offer and accept SACK-permitted (OFF: NewReno partial-ACK recovery only)" ON)
@@ -120,6 +121,9 @@ if(HERMES_VFS_MODEL STREQUAL generic)
 endif()
 if(HERMES_KSTAT)
     list(APPEND HERMES_MODE_DEFINITIONS HERMES_KSTAT)
+    if(HERMES_KSTAT_PMU)
+        list(APPEND HERMES_MODE_DEFINITIONS HERMES_KSTAT_PMU)
+    endif()
 endif()
 foreach(_flag SACK TIMESTAMPS WSCALE DELACK IDLE_RESTART)
     if(NOT HERMES_TCP_${_flag})

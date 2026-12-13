@@ -55,11 +55,15 @@ static void snapshot_local()
     if (self->generation == wanted)
         return;
     const uint64_t rings_wanted = __atomic_load_n(&rings_generation, __ATOMIC_ACQUIRE);
+#ifdef HERMES_KSTAT_PMU
     if (self->programmed != rings_wanted) {
         pmu_program(rings);
         self->programmed = rings_wanted;
     }
     pmu_read(self->events);
+#else
+    (void)rings_wanted;
+#endif
     __atomic_store_n(&self->generation, wanted, __ATOMIC_RELEASE);
 }
 
@@ -105,7 +109,11 @@ static void build_report()
 {
     report_len = 0;
     emit("config %s\n", HERMES_CONFIG_STRING);
+#ifdef HERMES_KSTAT_PMU
     emit("pmu %s\nrings %s\n", pmu_vendor(), ring_names[rings]);
+#else
+    emit("pmu off\n");
+#endif
     emit("tsc_hz %lu\ncpus %d\n", tsc_ticks_from_micros(1000000), cpu_count());
 
     uint64_t counter_totals[KSTAT_COUNTER_COUNT] = { 0 };
@@ -116,16 +124,22 @@ static void build_report()
             counter_totals[c] += v;
             emit("cpu.%d.%s %lu\n", i, counter_names[c], v);
         }
+#ifdef HERMES_KSTAT_PMU
         for (int e = 0; e < PMU_EVENT_COUNT; e++) {
             const uint64_t v = pmu_cpus[i].events[e] - base_events[i][e];
             event_totals[e] += v;
             emit("cpu.%d.pmu.%s %lu\n", i, pmu_event_names[e], v);
         }
+#endif
     }
     for (int c = 0; c < KSTAT_COUNTER_COUNT; c++)
         emit("%s %lu\n", counter_names[c], counter_totals[c]);
+#ifdef HERMES_KSTAT_PMU
     for (int e = 0; e < PMU_EVENT_COUNT; e++)
         emit("pmu.%s %lu\n", pmu_event_names[e], event_totals[e]);
+#else
+    (void)event_totals;
+#endif
 
 #define TCP_EMIT(field) emit("tcp.%s %lu\n", #field, __atomic_load_n(&tcpstat.field, __ATOMIC_RELAXED));
     TCP_FIELDS(TCP_EMIT)
