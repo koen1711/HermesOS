@@ -378,6 +378,10 @@ void tcp_sndbuf_expand(struct tcpcb* tp)
     uint64_t want = 2ull * tp->snd_cwnd;
     if (want > TCP_WMEM_MAX)
         want = TCP_WMEM_MAX;
-    if (want > so->snd.hiwat)
-        so->snd.hiwat = want;
+    if (want <= so->snd.hiwat)
+        return;
+    const bool was_writable = sockbuf_writable(&so->snd);
+    so->snd.hiwat = want;
+    if (!was_writable && sockbuf_writable(&so->snd))
+        sock_wakeup(so, VFS_POLLOUT);
 }

@@ -1,6 +1,7 @@
 #include "virtio.h"
 
 #include <hardware/interrupts/irq.h>
+#include <drivers/stats/kstat.h>
 #include <hardware/memory/alloc.h>
 #include <hardware/memory/mmu.h>
 #include <hardware/memory/pmm.h>
@@ -292,8 +293,10 @@ void virtqueue_kick(struct virtqueue* vq)
     } else {
         notify = !(vq->used->flags & VRING_USED_F_NO_NOTIFY);
     }
-    if (notify)
+    if (notify) {
+        kstat_add(KSTAT_virtio_kicks, 1);
         port_write_u16(vq->dev->io + VIO_QUEUE_NOTIFY, vq->index);
+    }
 }
 
 bool virtqueue_get(struct virtqueue* vq, uint16_t* head, uint32_t* len)

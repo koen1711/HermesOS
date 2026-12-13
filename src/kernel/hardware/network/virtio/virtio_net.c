@@ -107,7 +107,9 @@ static void vnet_rx_post(struct vnet_device* dev, struct netbuf* nb)
 
 static struct netbuf* vnet_rx_alloc()
 {
-#ifdef HERMES_VIRTIO_RX_BUF_4K
+#if defined(HERMES_VIRTIO_RX_BUF_16K)
+    return netbuf_alloc_jumbo(true);
+#elif defined(HERMES_VIRTIO_RX_BUF_4K)
     return netbuf_alloc_big(true);
 #else
     return netbuf_alloc_cluster(true);
@@ -756,8 +758,10 @@ static void vnet_probe(const pci_address addr)
         terminal_printf("virtio-net: no usable irq\n");
         return;
     }
+#ifndef HERMES_VIRTIO_IRQFD
     virtio_driver_ok(&dev->vdev);
     virtqueue_kick(&dev->rxq);
+#endif
 
     eth_ifattach(nif, dev->mac);
     netif_link_state_change(nif, vnet_link_up(dev) ? NETIF_LINK_UP : NETIF_LINK_DOWN);
@@ -766,6 +770,19 @@ static void vnet_probe(const pci_address addr)
     terminal_printf("virtio-net%d: %02x:%02x:%02x:%02x:%02x:%02x, queues %u/%u, irq %u, features %08x\n", index,
                     dev->mac[0], dev->mac[1], dev->mac[2], dev->mac[3], dev->mac[4], dev->mac[5], dev->rxq.size,
                     dev->txq.size, dev->vdev.irq, features);
+}
+
+void virtio_net_start()
+{
+#ifdef HERMES_VIRTIO_IRQFD
+    for (int i = 0; i < VNET_MAX_DEVS; i++) {
+        struct vnet_device* dev = __atomic_load_n(&vnet_devs[i], __ATOMIC_SEQ_CST);
+        if (!dev)
+            continue;
+        virtio_driver_ok(&dev->vdev);
+        virtqueue_kick(&dev->rxq);
+    }
+#endif
 }
 
 void virtio_net_initialize()
